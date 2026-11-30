@@ -216,3 +216,18 @@ Die Dominanz des Tertiären Sektors:
 
 **B**rasilien, **R**ussland, **I**ndien, **C**hina, (**S**üdafrika)
 
+
+
+|      | Marke      | Land |
+| ---- | ---------- | ---- |
+| 1    | Apple      | USA  |
+| 2    | Google     | USA  |
+| 3    | Microsoft  | USA  |
+| 4    | Amazon     | USA  |
+| 5    | Nvidia     | USA  |
+| 6    | Facebook   | USA  |
+| 7    | Instagram  | USA  |
+| 8    | McDonald's | USA  |
+| 9    | Oracle     | USA  |
+| 10   | Visa       | USA  |
+

@@ -1,0 +1,46 @@
+# Git & IDE
+.git
+.gitignore
+.vscode
+.idea
+*.log
+.DS_Store
+Thumbs.db
+
+# Python caches & virtual environments
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+.env
+.env.local
+
+# Node build artifacts (rebuilt cleanly inside multi-stage Dockerfile)
+fll-robot-game-livestream/node_modules/
+fll-robot-game-livestream/build/
+fll-robot-game-livestream/dist/
+
+# Large media, datasets & training outputs (mounted as volumes at runtime)
+videos/
+*.mp4
+*.avi
+*.mov
+*.mkv
+runs/
+*.cache
+dataset/raw/*
+!dataset/raw/.gitkeep
+dataset/train/images/*
+dataset/train/labels/*
+dataset/valid/images/*
+dataset/valid/labels/*
+dataset/test/images/*
+dataset/test/labels/*
+
+# Duplicate model artifacts (models/best.onnx and models/best.pt are kept)
+best.pt
+best.onnx
+*.engine

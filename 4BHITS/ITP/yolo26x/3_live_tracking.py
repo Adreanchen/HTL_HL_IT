@@ -36,16 +36,19 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
+_VISION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fll-vision")
+if _VISION_PATH not in sys.path:
+	sys.path.insert(0, _VISION_PATH)
+
 try:
 	import torch
 	from ultralytics import YOLO
-except ImportError as exc:
-	print(
-		f"[ERROR] Missing required dependency ({exc}). Install with:\n"
-		"  pip install -r requirements.txt",
-		file=sys.stderr,
-	)
-	sys.exit(1)
+except ImportError:
+	torch = None
+	YOLO = None
+
+from src.app.detector import OnnxYoloDetector
+from src.app.tracker import PredictiveCameraTracker
 
 
 # =====================================================================
@@ -65,6 +68,9 @@ MAX_BOX_AREA_RATIO = 0.35
 
 # 3. SMOOTH CAMERA ZOOM & FLUID-HEAD PANNING PHYSICS:
 TARGET_FPS = 60
+# Maximum frames per second to run AI/motion analysis (video capture, smooth zoom, HUD, and hotkeys still run at full FPS).
+# Change this value (e.g. 10, 15, 30) to adjust the analysis rate, or set to <= 0 or None to analyze every frame.
+ANALYSIS_FPS = 15
 ROBOT_ZOOM_W = 0.58          # Zoomed window width as fraction of full frame width
 ROBOT_ZOOM_ASPECT = 9.0 / 16.0
 ROBOT_ZOOM_H_MAX = 0.62
@@ -72,7 +78,7 @@ TARGET_SMOOTH_SPEED = 8.0    # Stage-1 target trajectory smoothing rate
 PAN_SPEED = 6.5              # Stage-2 fluid-head camera pan speed
 ZOOM_SPEED = 4.5             # Stage-2 smooth zoom in/out speed
 PAN_DEADZONE_RATIO = 0.012   # Deadzone ratio to prevent micro-jitter
-OUT_OF_FRAME_HOLD_SEC = 0.45 # Seconds to hold focus before smoothly zooming out when lost
+OUT_OF_FRAME_HOLD_SEC = 15.0 # Seconds to hold last position before zooming out when lost
 
 
 def enable_high_res_timer() -> None:
@@ -85,11 +91,11 @@ def enable_high_res_timer() -> None:
 
 
 def resolve_weights_path(preferred: str, use_cuda: bool = False) -> str:
-	"""Finds trained `.engine` / `.pt` weights across common output locations or falls back to `yolo26x.pt`."""
+	"""Finds trained `.engine` / `.onnx` / `.pt` weights across common output locations."""
 	candidates = []
 	if preferred and preferred != "best.pt":
 		candidates.append(preferred)
-	if use_cuda:
+	if use_cuda and YOLO is not None:
 		candidates.extend(
 			[
 				"best.engine",
@@ -99,13 +105,20 @@ def resolve_weights_path(preferred: str, use_cuda: bool = False) -> str:
 		)
 	candidates.extend(
 		[
-			preferred,
-			"best.pt",
-			os.path.join("models", "best.pt"),
-			os.path.join("runs", "detect", "fll_robot_yolo26x", "weights", "best.pt"),
-			os.path.join("runs", "detect", "train", "weights", "best.pt"),
+			os.path.join("models", "best.onnx"),
+			"best.onnx",
 		]
 	)
+	if YOLO is not None and torch is not None:
+		candidates.extend(
+			[
+				preferred,
+				"best.pt",
+				os.path.join("models", "best.pt"),
+				os.path.join("runs", "detect", "fll_robot_yolo26x", "weights", "best.pt"),
+				os.path.join("runs", "detect", "train", "weights", "best.pt"),
+			]
+		)
 	for path in candidates:
 		if path and os.path.isfile(path):
 			return path
@@ -152,30 +165,21 @@ def open_camera_robust(source, width: int = 1280, height: int = 720, fps: int = 
 
 class SmoothCameraController:
 	"""
-	Two-stage exponential smoothing virtual camera that smoothly pans to follow the robot's
-	(X, Y) center coordinates and zooms in while active, then smoothly zooms back out to the
-	full table view when the robot is out of frame or stationary.
+	Predictive Kalman-filtered virtual camera that leads smoothly ahead of moving robots
+	and holds focus on the robot's last known position when stopped or occluded.
 	"""
 
 	def __init__(self):
-		self.cam_x: Optional[float] = None
-		self.cam_y: Optional[float] = None
-		self.cur_win_w: Optional[float] = None
-		self.cur_win_h: Optional[float] = None
-		self.smooth_tx: Optional[float] = None
-		self.smooth_ty: Optional[float] = None
-		self.anchor_tx: Optional[float] = None
-		self.anchor_ty: Optional[float] = None
+		self._tracker = PredictiveCameraTracker(
+			hold_sec=OUT_OF_FRAME_HOLD_SEC,
+			zoom_w_ratio=ROBOT_ZOOM_W,
+			preserve_frame_aspect=True,
+		)
+		self.last_state = None
 
 	def reset(self, frame_w: int, frame_h: int) -> None:
-		self.cam_x = frame_w * 0.5
-		self.cam_y = frame_h * 0.5
-		self.smooth_tx = self.cam_x
-		self.smooth_ty = self.cam_y
-		self.anchor_tx = self.cam_x
-		self.anchor_ty = self.cam_y
-		self.cur_win_w = float(frame_w)
-		self.cur_win_h = float(frame_h)
+		self._tracker.reset(frame_w, frame_h)
+		self.last_state = None
 
 	def update(
 		self,
@@ -183,56 +187,23 @@ class SmoothCameraController:
 		frame_h: int,
 		target_center: Optional[Tuple[int, int]],
 		dt: float,
+		is_new_observation: bool = True,
 	) -> Tuple[int, int, int, int]:
-		"""
-		Updates smooth pan/zoom state and returns the current crop window `(wx, wy, win_w, win_h)`.
-		When `target_center` is None, smoothly zooms out to the full uncropped frame.
-		"""
-		if self.cam_x is None or self.cur_win_w is None:
-			self.reset(frame_w, frame_h)
+		now = time.perf_counter()
+		if target_center is not None and is_new_observation:
+			self._tracker.observe(float(target_center[0]), float(target_center[1]), frame_w, frame_h, now)
 
-		dt = max(0.001, min(0.1, dt))
-		aspect = frame_h / float(max(1, frame_w))
+		state = self._tracker.step(frame_w, frame_h, dt, now)
+		self.last_state = state
 
-		if target_center is not None:
-			raw_tx, raw_ty = float(target_center[0]), float(target_center[1])
-			deadzone_px = max(4.0, min(frame_w, frame_h) * PAN_DEADZONE_RATIO)
-			if (
-				self.anchor_tx is None
-				or math.hypot(raw_tx - self.anchor_tx, raw_ty - self.anchor_ty) > deadzone_px
-			):
-				self.anchor_tx, self.anchor_ty = raw_tx, raw_ty
-
-			target_win_w = float(max(120.0, min(float(frame_w), frame_w * ROBOT_ZOOM_W)))
-			target_win_h = float(max(90.0, min(float(frame_h), target_win_w * aspect)))
-		else:
-			# No robot detected or no movement -> unfocus and zoom smoothly out to full frame
-			self.anchor_tx = frame_w * 0.5
-			self.anchor_ty = frame_h * 0.5
-			target_win_w = float(frame_w)
-			target_win_h = float(frame_h)
-
-		# Stage 1: Smooth target trajectory
-		t_alpha = 1.0 - math.exp(-TARGET_SMOOTH_SPEED * dt)
-		self.smooth_tx += (self.anchor_tx - self.smooth_tx) * t_alpha
-		self.smooth_ty += (self.anchor_ty - self.smooth_ty) * t_alpha
-
-		# Stage 2: Fluid-head camera pan & optical zoom
-		pan_alpha = 1.0 - math.exp(-PAN_SPEED * dt)
-		zoom_alpha = 1.0 - math.exp(-ZOOM_SPEED * dt)
-		self.cam_x += (self.smooth_tx - self.cam_x) * pan_alpha
-		self.cam_y += (self.smooth_ty - self.cam_y) * pan_alpha
-		self.cur_win_w += (target_win_w - self.cur_win_w) * zoom_alpha
-		self.cur_win_h += (target_win_h - self.cur_win_h) * zoom_alpha
-
-		win_w = max(64, min(frame_w, int(round(self.cur_win_w))))
-		win_h = max(64, min(frame_h, int(round(self.cur_win_h))))
+		win_w = max(64, min(frame_w, int(round(state.win_w))))
+		win_h = max(64, min(frame_h, int(round(state.win_h))))
 
 		if win_w >= frame_w - 2 and win_h >= frame_h - 2:
 			return 0, 0, frame_w, frame_h
 
-		wx = max(0, int(round(self.cam_x - win_w * 0.5)))
-		wy = max(0, int(round(self.cam_y - win_h * 0.5)))
+		wx = max(0, int(round(state.cam_x - win_w * 0.5)))
+		wy = max(0, int(round(state.cam_y - win_h * 0.5)))
 		if wx + win_w > frame_w:
 			wx = max(0, frame_w - win_w)
 		if wy + win_h > frame_h:
@@ -951,22 +922,31 @@ def run_live_tracking(
 
 	# Auto-resolve acceleration device
 	dev_lower = str(device).strip().lower()
+	has_cuda = bool(torch is not None and torch.cuda.is_available())
+	has_mps = bool(torch is not None and hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
 	if dev_lower in ("auto", "default", ""):
-		if torch.cuda.is_available():
+		if has_cuda:
 			device = "cuda:0"
-		elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+		elif has_mps:
 			device = "mps"
 		else:
 			device = "cpu"
-	elif device.startswith("cuda") and not torch.cuda.is_available():
+	elif device.startswith("cuda") and not has_cuda:
 		print("[WARN] CUDA is not available in current PyTorch environment; falling back to CPU.")
 		device = "cpu"
 	use_half = device.startswith("cuda")
 
 	resolved_weights = resolve_weights_path(weights_path, use_cuda=use_half)
-	is_custom_best = os.path.basename(resolved_weights).lower() in ("best.pt", "best.engine")
-	print(f"[INFO] Loading YOLO26x weights: {resolved_weights} on {device} (FP16={use_half})")
-	model = YOLO(resolved_weights, task="detect")
+	onnx_model = None
+	model = None
+	if resolved_weights.lower().endswith(".onnx"):
+		print(f"[INFO] Loading lightweight ONNX Runtime model: {resolved_weights}")
+		onnx_model = OnnxYoloDetector(resolved_weights)
+	else:
+		if YOLO is None:
+			raise RuntimeError("PyTorch/Ultralytics is required to load .pt/.engine weights. Export .onnx or install requirements-train.txt.")
+		print(f"[INFO] Loading YOLO26x weights: {resolved_weights} on {device} (FP16={use_half})")
+		model = YOLO(resolved_weights, task="detect")
 
 	print(f"[INFO] Opening camera source: {source}...")
 	cap = open_camera_robust(source)
@@ -991,6 +971,8 @@ def run_live_tracking(
 	last_detection: Optional[Tuple[int, int, int, int, int, int, float]] = None
 	last_seen_time = 0.0
 	last_center: Optional[Tuple[int, int]] = None
+	analysis_interval = (1.0 / ANALYSIS_FPS) if (ANALYSIS_FPS is not None and ANALYSIS_FPS > 0) else 0.0
+	last_analysis_time: Optional[float] = None
 	view_mode = 0  # 0 = Split View (Tracker HUD + Smooth Zoom), 1 = Smooth Zoom Only, 2 = Tracker HUD Only
 
 	window_name = "FLL YOLO26x Robot Tracker (q: quit | v: view | m: motion-gate | +/-: conf)"
@@ -1030,57 +1012,90 @@ def run_live_tracking(
 
 			disconnect_streak = 0
 			frame_h, frame_w = frame.shape[:2]
-			motion_mask = motion_gate.get_motion_mask(frame)
 
-			# Run YOLO26x inference on GPU (natively NMS-free)
-			with torch.inference_mode():
-				results = model.predict(
-					source=frame,
-					device=device,
-					conf=conf_threshold,
-					nms=False,
-					imgsz=imgsz,
-					half=use_half,
-					verbose=False,
-				)
-
-			det = select_best_robot_detection(
-				results=results,
-				frame_w=frame_w,
-				frame_h=frame_h,
-				conf_threshold=conf_threshold,
-				last_center=last_center,
-				motion_gate=motion_gate,
-				motion_mask=motion_mask,
-				require_motion=require_motion,
-				frame=frame,
+			should_analyze = (
+				last_analysis_time is None
+				or analysis_interval <= 0.0
+				or (now - last_analysis_time) >= analysis_interval
 			)
+			obs_center = None
+			if should_analyze:
+				last_analysis_time = now
+				motion_mask = motion_gate.get_motion_mask(frame)
 
-			# Fallback 1: Moving LEGO robot contour tracker (rejecting human hands/arms)
-			if det is None:
-				det = detect_motion_fallback(
-					motion_mask=motion_mask,
-					frame_w=frame_w,
-					frame_h=frame_h,
-					frame=frame,
-					last_center=last_center,
-				)
+				det = None
+				if onnx_model is not None:
+					cands = onnx_model.predict(frame, conf_thresh=conf_threshold)
+					for x1_f, y1_f, x2_f, y2_f, conf in cands:
+						x1, y1 = max(0, int(round(x1_f))), max(0, int(round(y1_f)))
+						x2, y2 = min(frame_w, int(round(x2_f))), min(frame_h, int(round(y2_f)))
+						area = float((x2 - x1) * (y2 - y1))
+						total_area = float(frame_w * frame_h)
+						if area < total_area * MIN_BOX_AREA_RATIO or area > total_area * MAX_BOX_AREA_RATIO:
+							continue
+						if require_motion and not motion_gate.is_bbox_moving(motion_mask, (x1, y1, x2, y2), frame_w, frame_h):
+							continue
+						if is_human_hand_or_arm(frame, (x1, y1, x2, y2)) or not has_lego_robot_appearance(frame, (x1, y1, x2, y2)):
+							continue
+						det = (x1, y1, x2, y2, int(round((x1 + x2) * 0.5)), int(round((y1 + y2) * 0.5)), conf)
+						break
+				elif model is not None:
+					# Run YOLO inference on GPU/CPU
+					with torch.inference_mode():
+						results = model.predict(
+							source=frame,
+							device=device,
+							conf=conf_threshold,
+							nms=False,
+							imgsz=imgsz,
+							half=use_half,
+							verbose=False,
+						)
 
-			# Fallback 2: Visual stationary LEGO robot detector (launch areas & field)
-			if det is None and not require_motion:
-				det = detect_stationary_lego_robot(frame, last_center=last_center)
+					det = select_best_robot_detection(
+						results=results,
+						frame_w=frame_w,
+						frame_h=frame_h,
+						conf_threshold=conf_threshold,
+						last_center=last_center,
+						motion_gate=motion_gate,
+						motion_mask=motion_mask,
+						require_motion=require_motion,
+						frame=frame,
+					)
 
-			if det is not None:
-				last_detection = det
-				last_seen_time = now
-				last_center = (det[4], det[5])
-			elif last_detection is not None and (now - last_seen_time) > OUT_OF_FRAME_HOLD_SEC:
-				# Robot is out of frame or stopped moving -> clear focus
-				last_detection = None
-				last_center = None
+				# Fallback 1: Moving LEGO robot contour tracker (rejecting human hands/arms)
+				if det is None:
+					det = detect_motion_fallback(
+						motion_mask=motion_mask,
+						frame_w=frame_w,
+						frame_h=frame_h,
+						frame=frame,
+						last_center=last_center,
+					)
 
+				# Fallback 2: Visual stationary LEGO robot detector (launch areas & field)
+				if det is None and not require_motion:
+					det = detect_stationary_lego_robot(frame, last_center=last_center)
+
+				if det is not None:
+					last_detection = det
+					last_seen_time = now
+					last_center = (det[4], det[5])
+					obs_center = (det[4], det[5])
+				elif last_detection is not None and (now - last_seen_time) > 1.2:
+					# Briefly lost/occluded: camera controller still holds last position for OUT_OF_FRAME_HOLD_SEC (15s)
+					last_detection = None
+					last_center = None
+
+			wx, wy, win_w, win_h = camera_ctrl.update(
+				frame_w,
+				frame_h,
+				obs_center,
+				dt,
+				is_new_observation=(obs_center is not None),
+			)
 			active_target = (last_detection[4], last_detection[5]) if last_detection is not None else None
-			wx, wy, win_w, win_h = camera_ctrl.update(frame_w, frame_h, active_target, dt)
 
 			# 1. Build Smooth Zoomed View
 			cropped = frame[wy : wy + win_h, wx : wx + win_w]
@@ -1165,6 +1180,8 @@ def run_live_tracking(
 				camera_ctrl.reset(frame_w, frame_h)
 				last_detection = None
 				last_center = None
+				last_seen_time = 0.0
+				last_analysis_time = None
 			elif key in (ord("m"), ord("M")):
 				require_motion = not require_motion
 				print(f"[INFO] Motion gate set to: {require_motion}")

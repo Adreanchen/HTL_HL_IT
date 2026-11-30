@@ -220,3 +220,42 @@ z.B. Zugriff auf eine zentrale Logging-Funktionalität in eine Datei
 Oauth (Open Authorization) ist eine standardisierte, sichere API-Autorisierung für Desktop-, Web-, und Mobile-Anwendungen. Aktuell ist Version 2.0 z.B.: Einem Client wird der Zugriff auf den Resource Server (Rest-API) durch einen Authorization Server gewährt, ohne geheime Details seiner Zugangsdaten dem Resource-Server preiszugeben.
 
 <img src="pics/0AUTH.png">
+
+## Datenstrukturen
+
+Datenstrukturen werden benötigt, um Daten zu speichern, zu organisieren und zu verwalten. Sie ermöglichen die effiziente Verarbeitung von Daten und sind grundlegend für die effektive Implementierung von Algorithmen (sortieren, suchen, …).   
+
+Die wichtigsten Vertreter sind:
+
+### List (z. B. `ArrayList`, `LinkedList`, …)
+
+- Doppelte Objekte erlaubt
+- Reihenfolge bleibt erhalten
+- Komfortable Alternative zu Arrays
+
+```java
+List<String> stringList = new ArrayList<>();
+stringList.add("Tim");
+```
+
+### Set (z. B. `HashSet`, `TreeSet`, …)
+
+- Menge an Objekten, in der jedes Element nur einmal vorkommt
+
+```java
+Set<String> nameSet = new HashSet<>();
+nameSet.add("Tim");
+```
+
+### Map (z. B. `HashMap`)
+
+- Helfen bei der Speicherung von Schlüssel-Wert-Paaren
+
+```java
+Map<String, String> capitalCities = new HashMap<String, String>();
+capitalCities.put("England", "London");
+```
+
+**Quelle**
+
+- Realisierung von FIFO (First-In – First-Out) und LIFO (Last-In – First-Out) Speichern.

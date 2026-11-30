@@ -1,27 +1,31 @@
 import logging
+import os
 import sys
 
 
 def setup_logging():
 	"""
-	Configures root logger for console output (stdout) for Docker/production.
+	Configures root logger for console output.
+	Defaults to WARNING so only warnings and errors are printed unless LOG_LEVEL is overridden.
 	"""
-	logger = logging.getLogger()
-	logger.setLevel(logging.INFO)
+	level_name = os.environ.get("LOG_LEVEL", "WARNING").strip().upper()
+	level = getattr(logging, level_name, logging.WARNING)
 
-	# Remove any existing handlers
+	logger = logging.getLogger()
+	logger.setLevel(level)
+
 	if logger.hasHandlers():
 		logger.handlers.clear()
 
-	# Create console handler
 	ch = logging.StreamHandler(sys.stdout)
-	ch.setLevel(logging.INFO)
+	ch.setLevel(level)
 
-	# Create formatter
 	formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 	ch.setFormatter(formatter)
 
-	# Add handler to root logger
 	logger.addHandler(ch)
+
+	for noisy in ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi", "websockets"):
+		logging.getLogger(noisy).setLevel(level)
 
 	return logger

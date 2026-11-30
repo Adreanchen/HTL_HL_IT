@@ -1,274 +1,101 @@
-# FLL Robot Game Livestream & YOLO26x Vision Tracker
+# FLL Robot Game Livestream & Vision Tracker
 
-A unified real-time computer vision system for FIRST LEGO League (FLL) tables. Combines an automated dual-table OBS/Livestream video wall, high-speed FastAPI vision backend, mobile match control panel, and custom-trained YOLO26x LEGO robot tracker.
+A unified real-time computer vision system for FIRST LEGO League (FLL) tables. Combines an automated dual-table OBS/Livestream video wall, high-speed FastAPI vision backend, secure Tailwind CSS Match Control Studio, and a lightweight ONNX-powered LEGO robot tracker with predictive Kalman camera tracking.
 
-Supports **Windows**, **Linux**, and **macOS** with automatic hardware acceleration (**NVIDIA CUDA**, **Apple Silicon MPS**, and **CPU fallback**).
-
----
-
-## 1. Installation & Environment Setup
-
-The system works across all platforms and automatically selects the fastest available hardware. Choose your OS and hardware setup below:
-
-### 1.1 Install PyTorch for Your Hardware
-
-#### NVIDIA GPU (CUDA 13.0 Acceleration / NVIDIA DGX Spark Blackwell GB10) — *Windows & Linux*
-Recommended for fastest training and TensorRT FP16 inference (DGX Spark GB10, RTX 30/40/50 series, etc.):
-
-- **Windows**:
-  
-  ```powershell
-  py -3.12 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-  ```
-- **Linux**:
-  ```bash
-  python3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-  ```
+Supports **Python 3.15.2** across **Windows**, **Linux**, and **macOS** with automatic hardware acceleration (native **OpenCV DNN ONNX** on Python 3.15+, optional **ONNX Runtime** on Python <3.15, **NVIDIA CUDA / TensorRT**, **Apple MPS**, and **CPU**).
 
 ---
 
-#### Standard CPU (No Dedicated NVIDIA GPU) — *Windows, Linux & Mac*
-If you don't have an NVIDIA GPU, standard CPU-optimized wheels run tracking and training without any CUDA drivers:
+## 1. One-Command Quick Start (`run.py`)
+
+Clone the repo and run a single file with **Python 3.15.2** — no multi-GB PyTorch/CUDA downloads or `npm install` required:
 
 - **Windows**:
   ```powershell
-  py -3.12 -m pip install torch torchvision
+  py -3.15 run.py
   ```
 - **Linux / macOS**:
   ```bash
-  python3 -m pip install torch torchvision
+  python3.15 run.py
   ```
+
+On first launch, [`run.py`](./run.py) automatically:
+1. Creates `.env` from [`.env.example`](./.env.example) if missing.
+2. Checks and installs any missing lightweight runtime dependencies from [`requirements.txt`](./requirements.txt) (~65 MB total: OpenCV Headless with built-in DNN ONNX inference, NumPy, FastAPI, Uvicorn, WebSockets).
+3. Starts both servers concurrently:
+   - **Video Wall / OBS Display (Read-Only)**: `http://localhost:3000` (served from the pre-built Vite bundle in [`fll-robot-game-livestream/dist/`](./fll-robot-game-livestream/dist/))
+   - **Match Control Studio (Secure)**: `http://<YOUR-LAN-IP>:8002`
+
+*(If you prefer manual installation beforehand, run `pip install -r requirements.txt` first. Use `python run.py --dev` to run the Vite dev server, or `python run.py --no-install` to skip the startup package check.)*
 
 ---
 
-#### Apple Silicon Mac (M1 / M2 / M3 / M4) — *macOS Metal (MPS)*
-The codebase runs natively on macOS without any code modifications. PyTorch for macOS ARM64 automatically leverages Apple's GPU via Metal Performance Shaders (MPS):
+## 2. Security & `.env` Configuration
 
-- **macOS**:
+Edit `.env` to configure your video source and Control Studio password:
+
+```env
+VIDEO_SOURCE=0
+CONTROL_PASSWORD=your-strong-password
+```
+
+- **If `CONTROL_PASSWORD` is left blank**, the server generates a secure temporary password and prints it once in the terminal on startup.
+- All mutating and camera-calibration/recording endpoints on `:8002` are protected server-side with **PBKDF2-HMAC-SHA256** verification, signed **`HttpOnly` + `SameSite=Lax`** session cookies, **`X-CSRF-Token`** validation, login brute-force rate limiting (`429` after 5 failed attempts), strict CORS, and a strict `Content-Security-Policy`.
+- The Video Wall (`:3000`) uses only public read-only state/stream endpoints (`GET /api/state`, `WS /ws`, `GET /video-stream/*`).
+
+---
+
+## 3. Core Features
+
+### Predictive Kalman Tracking & Last-Position Hold
+- **2D Constant-Velocity Kalman Filter**: Smoothly predicts robot motion between detection ticks at 60 FPS and applies bounded velocity look-ahead while driving so spectators see ahead of the robot's path.
+- **Last-Position Hold**: When the robot stops or is temporarily occluded, velocity damps smoothly to zero and the camera stays focused on its **last known position** for up to 15 seconds (zooming back out only after extended absence or on Match Reset / Reset Zoom).
+- The Control Studio live preview shows the green robot box alongside a cyan prediction aim crosshair and velocity vector while keeping the Video Wall broadcast feed completely clean.
+
+### Tailwind CSS Control Studio (`:8002`)
+- **Dark Broadcast Studio UI** with an instant **Dark / Light theme toggle** and offline-compiled Tailwind CSS (works without internet at tournament venues).
+- **Live Whole-Camera View & Robot Drive Areas**: Always shows the full uncropped camera/video picture right on the Control Studio with draggable/resizable **Red** and **Blue** drive-area boxes overlaid directly on top.
+- **Hot-Plug Camera & Video Selection**: Automatically detects newly plugged-in USB cameras while running (`Scan Cameras` + 4s auto-scan) and lets you switch live between any connected camera, any recording in `videos/`, or a custom RTSP/file path without restarting.
+- Also includes Match Timer + 10s Pre-Countdown, Team Assignment & Swap, Live Tracker Streams, Raw Camera Recording, Team Roster `.txt` import/editor, and Video Wall Framing switcher.
+
+### Aspect-Preserving Video Wall Framing (`:3000`)
+- Eliminates idle full-table squishing (`object-fit: fill`) with three live-switchable framing modes controlled from the Control Studio:
+  - **Ambient Fill** *(default)*: Full table at true aspect ratio centered over a soft blurred ambient backdrop.
+  - **Fit (Bars)**: Full table at true aspect ratio with clean dark letterbox bars.
+  - **Cover**: Edge-to-edge fill at true aspect ratio.
+
+---
+
+## 4. Docker Deployment
+
+- **Standard Lightweight Image (Python 3.15, ~300 MB)**:
   ```bash
-  python3 -m pip install torch torchvision
+  cp .env.example .env
+  docker compose up -d --build
   ```
-
----
-
-#### AMD GPU (ROCm) — *Linux*
-If you are running an AMD Radeon GPU under Linux with ROCm:
-
-- **Linux**:
+- **NVIDIA DGX Spark (GB10 TensorRT)**:
   ```bash
-  python3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+  DOCKERFILE=Dockerfile.dgx docker compose up -d --build
   ```
 
 ---
 
-### 1.2 Install Project Requirements
+## 5. Optional: Custom Model Training & TensorRT Export
 
-Install the remaining dependencies (OpenCV, FastAPI, Ultralytics YOLO26x, ONNX export tools, etc.):
-
-- **Windows**:
-  ```powershell
-  py -3.12 -m pip install -r requirements.txt
-  ```
-- **Linux / macOS**:
-  ```bash
-  python3 -m pip install -r requirements.txt
-  ```
-
----
-
-### 1.3 Verify Hardware Acceleration
-
-Check that PyTorch detects your platform's accelerator:
-
-- **Windows**:
-  ```powershell
-  python -c "import torch; print('Device:', 'CUDA (' + torch.cuda.get_device_name(0) + ')' if torch.cuda.is_available() else 'Apple MPS' if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() else 'CPU')"
-  ```
-- **Linux / macOS**:
-  ```bash
-  python3 -c "import torch; print('Device:', 'CUDA (' + torch.cuda.get_device_name(0) + ')' if torch.cuda.is_available() else 'Apple MPS' if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() else 'CPU')"
-  ```
-
-*(Frontend `node_modules` are installed automatically the first time you run `python run.py` / `python3 run.py`.)*
-
----
-
-## 2. Run Everything with One Command
-
-From the root repository folder:
-
-- **Windows**:
-  ```powershell
-  python run.py
-  ```
-- **Linux / macOS**:
-  ```bash
-  python3 run.py
-  ```
-
-This single command starts both servers concurrently:
-- **Video Wall / Livestream Overlay (React)**: `http://localhost:3000`
-- **Phone / PC Match Control & ROI Calibration UI**: `http://<YOUR-LAN-IP>:8002`
-
-Press `Ctrl+C` in your terminal to stop all processes gracefully.
-
----
-
-## 3. Pre-Trained Weights (`best.pt` & `best.engine`)
-
-The repository includes pre-trained weights for the FLL LEGO robot:
-- [`best.pt`](./best.pt) (workspace root)
-- [`models/best.pt`](./models/best.pt)
-- `best.engine` / `models/best.engine` (optional TensorRT FP16 engine on NVIDIA CUDA GPUs, auto-generated during CUDA training or on demand via `python run.py export`)
-
-If you clone this repository, you **do not need to train a model**. `python run.py track` and `python run.py` detect and load `best.engine` (on CUDA, if present) or `best.pt` automatically. To build a TensorRT FP16 engine from existing `.pt` weights on a CUDA machine:
+Only needed if you want to train a new detector on custom labeled footage or export a hardware-specific TensorRT `.engine`:
 
 ```bash
-python run.py export
+pip install -r requirements-train.txt
+python run.py extract --video-dir videos --auto-label
+python run.py train
+python run.py export        # Exports models/best.onnx (or pass --export-only best.pt for .engine)
+python run.py track         # Standalone OpenCV debug window
 ```
 
 ---
 
-## 4. Custom YOLO26x Training Workflow (LEGO Robots & Extensible to Any Object)
+## 6. Running Automated Tests
 
-> [!TIP]
-> **Primary Purpose**: The core and default design of this project is dedicated to tracking **FIRST LEGO League (FLL) LEGO robots** (Spike Prime, Mindstorms, Robot Inventor, EV3) on competition mats while actively rejecting human hands, referee boards, and shadows. Pre-trained weights for LEGO robots are already included in [`best.pt`](./best.pt).
->
-> **Extensible to Other Objects**: The underlying computer vision architecture is completely modular. You can use this exact same 5-step workflow to train the system to track **any custom object, vehicle, or robot** (e.g., custom mobile robots, RC cars, drones, laboratory carts, balls, or industrial parts). The smooth fluid-head pan/zoom camera engine, motion-activity gating, and telemetry HUD are object-agnostic and will seamlessly lock onto whatever target class you train.
-
+```bash
+python -m pytest -v tests/test_upgrades.py
 ```
-┌─────────────────────────────────┐
-│ 1. Extract Frames from Video    │ python run.py extract --video recording.mp4
-└────────────────┬────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────┐
-│ 2. Annotate in Roboflow / CVAT │ Label target class (default: "robot")
-└────────────────┬────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────┐
-│ 3. Paste into dataset/ Folders  │ train/images, train/labels, valid/images, valid/labels
-└────────────────┬────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────┐
-│ 4. Train Model (Auto Device)    │ python run.py train
-└────────────────┬────────────────┘
-                 │
-                 ▼
-┌──────────────────────────────────────────┐
-│ 5. Auto-Generates best.pt & best.engine  │ Picked up automatically by live tracker & backend
-└──────────────────────────────────────────┘
-```
-
----
-
-### Step 1: Extract Frames from Video
-
-Extract representative frames from any `.mp4` video (e.g. `TestVideo_2.mp4` or your own target recording):
-
-- **Windows**:
-  ```powershell
-  python 1_extract_frames.py --video TestVideo_2.mp4 --interval 150
-  ```
-- **Linux / macOS**:
-  ```bash
-  python3 1_extract_frames.py --video TestVideo_2.mp4 --interval 150
-  ```
-
-Sampled frames are written to `dataset/raw/`. Adjust `--interval` as needed (e.g. `60` for every 2 seconds).
-
----
-
-### Step 2: Annotate Images (Roboflow / CVAT)
-
-1. Upload the frames from `dataset/raw/` to [Roboflow](https://roboflow.com/) or CVAT.
-2. Draw bounding boxes around your target object (class index `0`):
-   - **For FLL LEGO Robots (Default)**:
-     - **Do annotate**: LEGO Spike Prime / Mindstorms robot, including all active attachments.
-     - **Do NOT annotate**: Human hands, arms, mission models, or referee clipboards. Leaving them unannotated teaches the neural network to treat them as background.
-   - **For Any Other Custom Object (e.g., Drone, RC Car, Ball)**:
-     - **Do annotate**: Your specific target object in different positions, lighting conditions, and orientations.
-     - **Do NOT annotate**: Background clutter, human hands, obstacles, or reflections you want the tracker to ignore.
-3. In Roboflow, click **Generate Version** and export in **YOLOv8 / YOLO** format.
-
----
-
-### Step 3: Where to Paste Labeled Images & Annotations
-
-Extract the Roboflow zip file directly into the [`dataset/`](./dataset/) directory following this structure:
-
-```text
-dataset/
-├── data.yaml                     # Dataset config (nc: 1, names: [robot])
-├── train/
-│   ├── images/                   # Training JPG/PNG images
-│   │   ├── fll_frame_000150.jpg
-│   │   └── ...
-│   └── labels/                   # Matching YOLO TXT annotations
-│       ├── fll_frame_000150.txt
-│       └── ...
-└── valid/
-    ├── images/                   # Validation JPG/PNG images
-    │   ├── fll_frame_001200.jpg
-    │   └── ...
-    └── labels/                   # Matching YOLO TXT annotations
-        ├── fll_frame_001200.txt
-        └── ...
-```
-
-> [!NOTE]
-> Each `.txt` label file contains lines formatted as:
-> `0 <x_center> <y_center> <width> <height>` (normalized between `0.0` and `1.0`).
-> For single-target tracking, the class index is always `0`. (If you use a custom name like `drone` or `car`, you can update the label name in [`data.yaml`](./data.yaml)).
-
----
-
-### Step 4: Train Model (Auto Device: CUDA / MPS / CPU)
-
-Once images and labels are in `dataset/train/` and `dataset/valid/`:
-
-- **Windows**:
-  ```powershell
-  python run.py train
-  ```
-  *(Or: `python 2_train_model.py --epochs 50 --batch 32 --imgsz 1280`)*
-- **Linux / macOS**:
-  ```bash
-  python3 run.py train
-  ```
-  *(Or: `python3 2_train_model.py --epochs 50 --batch 32 --imgsz 1280`)*
-
-The training script automatically chooses the best available hardware:
-1. **NVIDIA CUDA GPU (`cuda:0`)** with FP16 mixed precision.
-2. **Apple Silicon GPU (`mps`)** on macOS M1/M2/M3/M4.
-3. **CPU** fallback on any standard workstation.
-
-When training completes, the best weights are automatically saved to [`best.pt`](./best.pt) and [`models/best.pt`](./models/best.pt). On NVIDIA CUDA GPUs, a TensorRT FP16 engine is also exported to `best.engine` and `models/best.engine` (you can skip this with `--no-export` or export anytime with `python run.py export`).
-
----
-
-### Step 5: Test & Run Live Tracking
-
-Test tracking with a webcam or video file:
-
-- **Windows**:
-  ```powershell
-  python run.py track
-  ```
-- **Linux / macOS**:
-  ```bash
-  python3 run.py track
-  ```
-
-*(To test on a recorded video file instead of a live webcam, pass `--source your_video.mp4`)*
-
-#### Live Tracking Hotkeys:
-| Key | Action |
-| :--- | :--- |
-| `v` | Cycle view modes (Split HUD+Zoom / Zoom Only / HUD Only) |
-| `r` | Reset camera zoom & smooth tracking state |
-| `+` / `-` | Increase / decrease confidence threshold |
-| `m` | Toggle movement requirement gate |
-| `q` / `ESC` | Quit tracker |

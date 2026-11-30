@@ -5,6 +5,11 @@ import cv2
 import numpy as np
 
 try:
+	import onnxruntime as ort
+except Exception:
+	ort = None
+
+try:
 	import torch
 	from ultralytics import YOLO
 except Exception:
@@ -26,6 +31,152 @@ from .config import (
 	YOLO_CONF,
 	YOLO_IMGSZ,
 )
+
+
+class OnnxYoloDetector:
+	"""
+	Lightweight ONNX YOLO object detector requiring zero PyTorch or Ultralytics.
+	Uses `onnxruntime` when installed, or OpenCV's built-in `cv2.dnn` ONNX engine
+	(allowing zero-extra-dependency ONNX inference on Python 3.15+).
+	Supports both standard YOLOv8/v11 output tensors [1, 4+nc, N] (via OpenCV NMS)
+	and end-to-end NMS-free YOLO26 tensors [1, N, 6].
+	"""
+
+	def __init__(self, model_path: str):
+		self.backend = "opencv_dnn"
+		self.session = None
+		self.net = None
+		self.input_name = "images"
+		self.imgsz_h = YOLO_IMGSZ
+		self.imgsz_w = YOLO_IMGSZ
+		self.input_dtype = np.float32
+
+		if ort is not None:
+			self.backend = "onnxruntime"
+			available = ort.get_available_providers()
+			preferred = [
+				p
+				for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider")
+				if p in available
+			] or ["CPUExecutionProvider"]
+			opts = ort.SessionOptions()
+			opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+			self.session = ort.InferenceSession(model_path, sess_options=opts, providers=preferred)
+			inp = self.session.get_inputs()[0]
+			self.input_name = inp.name
+			shape = inp.shape
+			self.imgsz_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0 else YOLO_IMGSZ
+			self.imgsz_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) and shape[3] > 0 else YOLO_IMGSZ
+			self.input_dtype = np.float16 if "float16" in str(inp.type).lower() else np.float32
+		else:
+			self.net = cv2.dnn.readNetFromONNX(model_path)
+			if int(cv2.__version__.split(".", 1)[0]) < 5:
+				self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+				self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+	def _letterbox(self, image: np.ndarray):
+		ih, iw = image.shape[:2]
+		scale = min(self.imgsz_w / float(max(1, iw)), self.imgsz_h / float(max(1, ih)))
+		nw = max(1, int(round(iw * scale)))
+		nh = max(1, int(round(ih * scale)))
+		resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nw != iw or nh != ih) else image
+		dw = (self.imgsz_w - nw) * 0.5
+		dh = (self.imgsz_h - nh) * 0.5
+		top = int(round(dh - 0.1))
+		bottom = int(round(dh + 0.1))
+		left = int(round(dw - 0.1))
+		right = int(round(dw + 0.1))
+		padded = cv2.copyMakeBorder(
+			resized,
+			max(0, top),
+			max(0, bottom),
+			max(0, left),
+			max(0, right),
+			cv2.BORDER_CONSTANT,
+			value=(114, 114, 114),
+		)
+		if padded.shape[0] != self.imgsz_h or padded.shape[1] != self.imgsz_w:
+			padded = cv2.resize(padded, (self.imgsz_w, self.imgsz_h), interpolation=cv2.INTER_LINEAR)
+		rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+		tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=self.input_dtype) / 255.0
+		return tensor[np.newaxis, ...], scale, float(max(0, left)), float(max(0, top))
+
+	def predict(self, image: np.ndarray, conf_thresh: float = YOLO_CONF):
+		"""Returns list of (x1, y1, x2, y2, conf) sorted descending by confidence."""
+		ih, iw = image.shape[:2]
+		blob, scale, pad_x, pad_y = self._letterbox(image)
+		if self.backend == "onnxruntime" and self.session is not None:
+			outputs = self.session.run(None, {self.input_name: blob})
+			if not outputs:
+				return []
+			raw = np.asarray(outputs[0])
+		elif self.net is not None:
+			self.net.setInput(blob)
+			raw = np.asarray(self.net.forward())
+		else:
+			return []
+		if raw.ndim == 3:
+			raw = raw[0]
+
+		# End-to-end NMS-free YOLO26 format: [N, 6] -> (x1, y1, x2, y2, conf, cls)
+		if raw.ndim == 2 and raw.shape[1] in (6, 7) and raw.shape[0] <= 500:
+			results = []
+			for row in raw:
+				conf = float(row[4])
+				if conf < conf_thresh:
+					continue
+				x1 = max(0.0, min(float(iw), (float(row[0]) - pad_x) / scale))
+				y1 = max(0.0, min(float(ih), (float(row[1]) - pad_y) / scale))
+				x2 = max(x1 + 1.0, min(float(iw), (float(row[2]) - pad_x) / scale))
+				y2 = max(y1 + 1.0, min(float(ih), (float(row[3]) - pad_y) / scale))
+				results.append((x1, y1, x2, y2, conf))
+			results.sort(key=lambda b: b[4], reverse=True)
+			return results
+
+		# Standard YOLOv8/v11 format: [4 + nc, N] -> transpose to [N, 4 + nc]
+		if raw.ndim == 2 and raw.shape[0] < raw.shape[1] and raw.shape[0] <= 128:
+			preds = raw.T
+		else:
+			preds = raw
+		if preds.ndim != 2 or preds.shape[1] < 5:
+			return []
+
+		cls_scores = preds[:, 4:]
+		if cls_scores.shape[1] == 1:
+			confs = cls_scores[:, 0]
+		else:
+			confs = np.max(cls_scores, axis=1)
+
+		keep_mask = confs >= conf_thresh
+		if not np.any(keep_mask):
+			return []
+
+		filtered = preds[keep_mask]
+		f_confs = confs[keep_mask]
+		cx = (filtered[:, 0] - pad_x) / scale
+		cy = (filtered[:, 1] - pad_y) / scale
+		bw = filtered[:, 2] / scale
+		bh = filtered[:, 3] / scale
+
+		nms_boxes = []
+		nms_scores = []
+		xyxy_list = []
+		for i in range(len(filtered)):
+			x1 = max(0.0, min(float(iw), float(cx[i] - bw[i] * 0.5)))
+			y1 = max(0.0, min(float(ih), float(cy[i] - bh[i] * 0.5)))
+			x2 = max(x1 + 1.0, min(float(iw), float(cx[i] + bw[i] * 0.5)))
+			y2 = max(y1 + 1.0, min(float(ih), float(cy[i] + bh[i] * 0.5)))
+			nms_boxes.append([int(round(x1)), int(round(y1)), int(round(x2 - x1)), int(round(y2 - y1))])
+			nms_scores.append(float(f_confs[i]))
+			xyxy_list.append((x1, y1, x2, y2, float(f_confs[i])))
+
+		idxs = cv2.dnn.NMSBoxes(nms_boxes, nms_scores, float(conf_thresh), 0.45)
+		if idxs is None or len(idxs) == 0:
+			return []
+		flat_idxs = np.asarray(idxs).reshape(-1).tolist()
+		results = [xyxy_list[int(i)] for i in flat_idxs]
+		results.sort(key=lambda b: b[4], reverse=True)
+		return results
 
 
 class AutoEnhancer:
@@ -140,31 +291,53 @@ class DetectorHybrid:
 		self.miss_streak = 0
 		self.smooth_bbox = None
 
+		self.onnx_model = None
 		self.yolo_model = None
 		self.yolo_device = "cpu"
 		self.yolo_half = False
-		if YOLO is not None and torch is not None:
-			use_cuda = torch.cuda.is_available()
+
+		repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+		use_cuda = bool(torch is not None and torch.cuda.is_available())
+
+		# 1. Prefer TensorRT .engine if CUDA + PyTorch + Ultralytics are installed
+		if use_cuda and YOLO is not None:
+			self.yolo_device = "cuda:0"
+			self.yolo_half = True
+			for cand_path in (
+				os.path.join(repo_root, "best.engine"),
+				os.path.join(repo_root, "models", "best.engine"),
+				os.path.join(repo_root, "fll-vision", "best.engine"),
+			):
+				if os.path.isfile(cand_path):
+					try:
+						self.yolo_model = YOLO(cand_path, task="detect")
+						break
+					except Exception:
+						self.yolo_model = None
+
+		# 2. Default lightweight path: ONNX (via onnxruntime or OpenCV DNN on Python 3.15+)
+		if self.yolo_model is None:
+			for cand_path in (
+				os.path.join(repo_root, "models", "best.onnx"),
+				os.path.join(repo_root, "best.onnx"),
+				os.path.join(repo_root, "fll-vision", "best.onnx"),
+			):
+				if os.path.isfile(cand_path):
+					try:
+						self.onnx_model = OnnxYoloDetector(cand_path)
+						break
+					except Exception:
+						self.onnx_model = None
+
+		# 3. Optional PyTorch (.pt) fallback when Ultralytics is installed and ONNX is absent
+		if self.yolo_model is None and self.onnx_model is None and YOLO is not None and torch is not None:
 			self.yolo_device = "cuda:0" if use_cuda else "cpu"
 			self.yolo_half = use_cuda
-			repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-			candidates = []
-			if use_cuda:
-				candidates.extend(
-					(
-						os.path.join(repo_root, "best.engine"),
-						os.path.join(repo_root, "models", "best.engine"),
-						os.path.join(repo_root, "fll-vision", "best.engine"),
-					)
-				)
-			candidates.extend(
-				(
-					os.path.join(repo_root, "best.pt"),
-					os.path.join(repo_root, "models", "best.pt"),
-					os.path.join(repo_root, "fll-vision", "best.pt"),
-				)
-			)
-			for cand_path in candidates:
+			for cand_path in (
+				os.path.join(repo_root, "models", "best.pt"),
+				os.path.join(repo_root, "best.pt"),
+				os.path.join(repo_root, "fll-vision", "best.pt"),
+			):
 				if os.path.isfile(cand_path):
 					try:
 						self.yolo_model = YOLO(cand_path, task="detect")
@@ -211,6 +384,120 @@ class DetectorHybrid:
 		fw_box = max(16, min(orig_w - fx, int(round(sw))))
 		fh_box = max(16, min(orig_h - fy, int(round(sh))))
 		return (fx, fy, fw_box, fh_box)
+
+	def _filter_yolo_candidates(self, table_frame: np.ndarray, xyxy_conf_list, motion_mask=None):
+		"""
+		Filters YOLO candidates against geometric, skin/hand-rejection, and LEGO appearance
+		guards, then scores all valid candidates by confidence, motion activity, tracking
+		continuity, and assembled-hub density so static loose parts/hands don't steal focus.
+		"""
+		orig_h, orig_w = table_frame.shape[:2]
+		min_motion_px = max(12, int(MIN_MOTION_PIXELS * 0.35))
+		max_step = max(DETECTION_WIDTH, DETECTION_HEIGHT) * MAX_STEP_RATIO
+
+		best_score = -1.0
+		best_raw = None
+
+		for x1, y1, x2, y2, conf in xyxy_conf_list:
+			ix1 = max(0, min(orig_w - 1, int(round(x1))))
+			iy1 = max(0, min(orig_h - 1, int(round(y1))))
+			ix2 = max(ix1 + 1, min(orig_w, int(round(x2))))
+			iy2 = max(iy1 + 1, min(orig_h, int(round(y2))))
+			area = float((ix2 - ix1) * (iy2 - iy1))
+			frame_area = float(max(1, orig_w * orig_h))
+			area_ratio = area / frame_area
+			if area_ratio < MIN_AREA_RATIO or area_ratio > MAX_AREA_RATIO:
+				continue
+			crop = table_frame[iy1:iy2, ix1:ix2]
+			ycrcb_c = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
+			hsv_c = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+			skin_c = cv2.bitwise_and(
+				cv2.inRange(ycrcb_c, (40, 133, 77), (255, 177, 127)),
+				cv2.inRange(hsv_c, (0, 25, 50), (22, 180, 255)),
+			)
+			true_skin_c = cv2.bitwise_and(
+				cv2.inRange(ycrcb_c, (40, 138, 77), (255, 177, 127)),
+				cv2.inRange(hsv_c, (0, 30, 50), (17, 180, 255)),
+			)
+			skin_px = int(cv2.countNonZero(skin_c))
+			skin_ratio = skin_px / area
+			true_skin_ratio = int(cv2.countNonZero(true_skin_c)) / area
+			cyan_strong = cv2.countNonZero(cv2.inRange(hsv_c, (85, 110, 55), (108, 255, 255)))
+			cyan_med = cv2.countNonZero(cv2.inRange(hsv_c, (85, 65, 55), (108, 255, 255)))
+			cyan_ratio = cyan_strong / area
+			cyan_med_ratio = cyan_med / area
+			white_px = cv2.countNonZero(cv2.inRange(hsv_c, (0, 0, 135), (180, 50, 255)))
+			white_ratio = white_px / area
+			near_border = (
+				ix1 < int(orig_w * 0.08)
+				or ix2 > int(orig_w * 0.92)
+				or iy1 < int(orig_h * 0.06)
+				or iy2 > int(orig_h * 0.92)
+			)
+			has_spike_robot_sig = (
+				(cyan_ratio >= 0.02 or cyan_med_ratio >= 0.025)
+				and white_ratio >= 0.25
+				and (true_skin_ratio <= 0.26 or not near_border)
+			)
+			if skin_ratio > 0.22 and not has_spike_robot_sig:
+				continue
+			px1, py1 = max(0, ix1 - 25), max(0, iy1 - 25)
+			px2, py2 = min(orig_w, ix2 + 25), min(orig_h, iy2 + 25)
+			pad_crop = table_frame[py1:py2, px1:px2]
+			pad_ycrcb = cv2.cvtColor(pad_crop, cv2.COLOR_BGR2YCrCb)
+			pad_hsv = cv2.cvtColor(pad_crop, cv2.COLOR_BGR2HSV)
+			pad_skin = cv2.bitwise_and(
+				cv2.inRange(pad_ycrcb, (40, 133, 77), (255, 177, 127)),
+				cv2.inRange(pad_hsv, (0, 25, 50), (22, 180, 255)),
+			)
+			pad_skin_ratio = cv2.countNonZero(pad_skin) / area
+			if pad_skin_ratio > 0.06 and cyan_ratio < 0.025:
+				continue
+			on_left_border = ix1 < int(orig_w * 0.06)
+			if near_border and cyan_ratio < 0.025 and (pad_skin_ratio > 0.05 or on_left_border):
+				continue
+			if not near_border and skin_ratio > 0.08 and cyan_ratio < 0.02 and white_ratio < 0.15:
+				continue
+			cyan_px = cv2.countNonZero(cv2.inRange(hsv_c, (82, 60, 55), (106, 255, 255)))
+			if white_ratio < 0.08 and (cyan_px / area) < 0.03:
+				continue
+
+			raw_w = max(16.0, x2 - x1)
+			raw_h = max(16.0, y2 - y1)
+			raw_cx = x1 + raw_w * 0.5
+			raw_cy = y1 + raw_h * 0.5
+			det_cx = raw_cx * DETECTION_WIDTH / float(orig_w)
+			det_cy = raw_cy * DETECTION_HEIGHT / float(orig_h)
+
+			score = float(conf) * (1.0 + 0.35 * min(1.0, white_ratio))
+			if area_ratio > 0.055 and white_ratio < 0.30:
+				score *= 0.80
+
+			if motion_mask is not None:
+				mx1 = max(0, int(ix1 * DETECTION_WIDTH / float(orig_w)) - 2)
+				my1 = max(0, int(iy1 * DETECTION_HEIGHT / float(orig_h)) - 2)
+				mx2 = min(DETECTION_WIDTH, int(ix2 * DETECTION_WIDTH / float(orig_w)) + 2)
+				my2 = min(DETECTION_HEIGHT, int(iy2 * DETECTION_HEIGHT / float(orig_h)) + 2)
+				if mx2 > mx1 and my2 > my1:
+					active_px = int(cv2.countNonZero(motion_mask[my1:my2, mx1:mx2]))
+					if active_px >= min_motion_px:
+						score *= 1.65
+
+			if self.last_center is not None:
+				dist = math.hypot(det_cx - self.last_center[0], det_cy - self.last_center[1])
+				if dist <= max_step:
+					score *= 1.40
+
+			if score > best_score:
+				best_score = score
+				best_raw = (raw_cx, raw_cy, raw_w, raw_h, det_cx, det_cy)
+
+		if best_raw is None:
+			return None
+
+		raw_cx, raw_cy, raw_w, raw_h, det_cx, det_cy = best_raw
+		self.last_center = (det_cx, det_cy)
+		return self._update_smooth_bbox(raw_cx, raw_cy, raw_w, raw_h, orig_w, orig_h)
 
 	def _detect_stationary_robot(self, table_frame: np.ndarray):
 		"""
@@ -374,7 +661,7 @@ class DetectorHybrid:
 				min_corner_teal = 220 if y0 < 200 else 105
 			else:
 				min_corner_teal = 135 if y0 < 200 else 75
-			if teal_cnt >= min_corner_teal and teal_cnt > best_corner_cnt:
+			if teal_cnt >= min_corner_teal:
 				clustered = cv2.morphologyEx(teal_in_arc, cv2.MORPH_CLOSE, self.kernel_cluster)
 				t_cnts, _ = cv2.findContours(clustered, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 				if not t_cnts:
@@ -388,11 +675,18 @@ class DetectorHybrid:
 				rx1 = min(x1 - 4, tx1 + 10)
 				ry1 = min(y1 - 4, ty1 + 26)
 				bw, bh = max(40, rx1 - rx0), max(44, ry1 - ry0)
+				# Require an assembled bright SPIKE hub surface inside the corner box (rejects loose spare cyan wheels)
+				hub_in_box = int(np.count_nonzero((V[ry0:ry1, rx0:rx1] >= 220) & (S[ry0:ry1, rx0:rx1] <= 42)))
+				if hub_in_box < int(bw * bh * 0.10):
+					continue
+				corner_score = teal_cnt + hub_in_box
+				if corner_score <= best_corner_cnt:
+					continue
 				fx = ox0 + int(round(rx0 * sw / float(W)))
 				fy = oy0 + int(round(ry0 * sh / float(H_grid)))
 				fw = int(round(bw * sw / float(W)))
 				fh = int(round(bh * sh / float(H_grid)))
-				best_corner_cnt = teal_cnt
+				best_corner_cnt = corner_score
 				best_corner = (fx, fy, fw, fh)
 
 		return best_corner
@@ -463,7 +757,18 @@ class DetectorHybrid:
 				static_mask = cv2.bitwise_not(cv2.dilate(mask_s, self.kernel_open))
 				cv2.accumulateWeighted(blur, self.bg_float, 0.12, mask=static_mask)
 
-		# 3. Primary YOLO26x detector (detects both moving and stationary LEGO robots while rejecting hands)
+		# 3. Primary ML Detector (ONNX via onnxruntime/OpenCV DNN; TensorRT/PyTorch when installed)
+		active_motion_mask = None if first_frame else motion_mask
+		if self.onnx_model is not None:
+			try:
+				cands = self.onnx_model.predict(table_frame, conf_thresh=YOLO_CONF)
+				if cands:
+					matched = self._filter_yolo_candidates(table_frame, cands, motion_mask=active_motion_mask)
+					if matched is not None:
+						return matched
+			except Exception:
+				pass
+
 		if self.yolo_model is not None and torch is not None:
 			try:
 				with torch.inference_mode():
@@ -480,77 +785,13 @@ class DetectorHybrid:
 					boxes = res[0].boxes
 					xyxy = boxes.xyxy.detach().cpu().numpy()
 					confs = boxes.conf.detach().cpu().numpy()
-					for idx in np.argsort(-confs):
-						x1, y1, x2, y2 = [float(v) for v in xyxy[int(idx)]]
-						ix1 = max(0, min(orig_w - 1, int(round(x1))))
-						iy1 = max(0, min(orig_h - 1, int(round(y1))))
-						ix2 = max(ix1 + 1, min(orig_w, int(round(x2))))
-						iy2 = max(iy1 + 1, min(orig_h, int(round(y2))))
-						area = float((ix2 - ix1) * (iy2 - iy1))
-						if area < (orig_w * orig_h) * MIN_AREA_RATIO or area > (orig_w * orig_h) * MAX_AREA_RATIO:
-							continue
-						crop = table_frame[iy1:iy2, ix1:ix2]
-						ycrcb_c = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
-						hsv_c = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-						skin_c = cv2.bitwise_and(
-							cv2.inRange(ycrcb_c, (40, 133, 77), (255, 177, 127)),
-							cv2.inRange(hsv_c, (0, 25, 50), (22, 180, 255)),
-						)
-						true_skin_c = cv2.bitwise_and(
-							cv2.inRange(ycrcb_c, (40, 138, 77), (255, 177, 127)),
-							cv2.inRange(hsv_c, (0, 30, 50), (17, 180, 255)),
-						)
-						skin_px = int(cv2.countNonZero(skin_c))
-						skin_ratio = skin_px / area
-						true_skin_ratio = int(cv2.countNonZero(true_skin_c)) / area
-						cyan_strong = cv2.countNonZero(cv2.inRange(hsv_c, (85, 110, 55), (108, 255, 255)))
-						cyan_med = cv2.countNonZero(cv2.inRange(hsv_c, (85, 65, 55), (108, 255, 255)))
-						cyan_ratio = cyan_strong / area
-						cyan_med_ratio = cyan_med / area
-						white_px = cv2.countNonZero(cv2.inRange(hsv_c, (0, 0, 135), (180, 50, 255)))
-						white_ratio = white_px / area
-						near_border = (
-							ix1 < int(orig_w * 0.08)
-							or ix2 > int(orig_w * 0.92)
-							or iy1 < int(orig_h * 0.06)
-							or iy2 > int(orig_h * 0.92)
-						)
-						has_spike_robot_sig = (
-							(cyan_ratio >= 0.02 or cyan_med_ratio >= 0.025)
-							and white_ratio >= 0.25
-							and (true_skin_ratio <= 0.26 or not near_border)
-						)
-						if skin_ratio > 0.22 and not has_spike_robot_sig:
-							continue
-						px1, py1 = max(0, ix1 - 25), max(0, iy1 - 25)
-						px2, py2 = min(orig_w, ix2 + 25), min(orig_h, iy2 + 25)
-						pad_crop = table_frame[py1:py2, px1:px2]
-						pad_ycrcb = cv2.cvtColor(pad_crop, cv2.COLOR_BGR2YCrCb)
-						pad_hsv = cv2.cvtColor(pad_crop, cv2.COLOR_BGR2HSV)
-						pad_skin = cv2.bitwise_and(
-							cv2.inRange(pad_ycrcb, (40, 133, 77), (255, 177, 127)),
-							cv2.inRange(pad_hsv, (0, 25, 50), (22, 180, 255)),
-						)
-						pad_skin_ratio = cv2.countNonZero(pad_skin) / area
-						if pad_skin_ratio > 0.06 and cyan_ratio < 0.025:
-							continue
-						on_left_border = ix1 < int(orig_w * 0.06)
-						if near_border and cyan_ratio < 0.025 and (pad_skin_ratio > 0.05 or on_left_border):
-							continue
-						if not near_border and skin_ratio > 0.08 and cyan_ratio < 0.02 and white_ratio < 0.15:
-							continue
-						cyan_px = cv2.countNonZero(cv2.inRange(hsv_c, (82, 60, 55), (106, 255, 255)))
-						if white_ratio < 0.08 and (cyan_px / area) < 0.03:
-							continue
-						raw_w = max(16.0, x2 - x1)
-						raw_h = max(16.0, y2 - y1)
-						raw_cx = x1 + raw_w * 0.5
-						raw_cy = y1 + raw_h * 0.5
-						self.last_center = (
-							raw_cx * DETECTION_WIDTH / float(orig_w),
-							raw_cy * DETECTION_HEIGHT / float(orig_h),
-						)
-						return self._update_smooth_bbox(raw_cx, raw_cy, raw_w, raw_h, orig_w, orig_h)
+					cands = [
+						(float(xyxy[int(idx)][0]), float(xyxy[int(idx)][1]), float(xyxy[int(idx)][2]), float(xyxy[int(idx)][3]), float(confs[int(idx)]))
+						for idx in np.argsort(-confs)
+					]
+					matched = self._filter_yolo_candidates(table_frame, cands, motion_mask=active_motion_mask)
+					if matched is not None:
+						return matched
 			except Exception:
 				pass
 

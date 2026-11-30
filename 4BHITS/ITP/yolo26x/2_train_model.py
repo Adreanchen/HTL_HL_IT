@@ -58,6 +58,46 @@ def resolve_training_device(device: str = DEFAULT_DEVICE) -> str:
 		return "cpu"
 
 
+def export_onnx_model(
+	weights_path: Path,
+	imgsz: int = DEFAULT_IMGSZ,
+) -> Path:
+	"""
+	Exports trained `.pt` weights to a lightweight ONNX `.onnx` file (opset 17)
+	and copies it to `./best.onnx` and `./models/best.onnx` so live tracking runs
+	without requiring PyTorch or Ultralytics.
+	"""
+	weights_path = Path(weights_path).resolve()
+	if not weights_path.is_file():
+		raise FileNotFoundError(f"Cannot export ONNX model: weights not found at '{weights_path}'.")
+
+	print(f"[INFO] Exporting ONNX model from {weights_path} (imgsz={imgsz})...")
+	model = YOLO(str(weights_path))
+	exported = model.export(format="onnx", imgsz=imgsz, opset=17, simplify=False)
+	exported_path = Path(exported).resolve() if exported else weights_path.with_suffix(".onnx")
+	if not exported_path.is_file():
+		candidate = weights_path.with_suffix(".onnx")
+		if candidate.is_file():
+			exported_path = candidate.resolve()
+		else:
+			raise FileNotFoundError(f"ONNX export finished, but model file was not found at '{exported_path}'.")
+
+	root_onnx = Path("best.onnx").resolve()
+	models_dir = Path("models")
+	models_dir.mkdir(parents=True, exist_ok=True)
+	models_onnx = (models_dir / "best.onnx").resolve()
+
+	if exported_path != root_onnx:
+		shutil.copy2(exported_path, root_onnx)
+	if exported_path != models_onnx:
+		shutil.copy2(exported_path, models_onnx)
+
+	print(f"[ONNX] Exported model: {exported_path}")
+	print(f"[ONNX] Copied to root: {root_onnx}")
+	print(f"[ONNX] Copied to dir : {models_onnx}")
+	return models_onnx
+
+
 def export_tensorrt_engine(
 	weights_path: Path,
 	imgsz: int = DEFAULT_IMGSZ,
@@ -175,6 +215,12 @@ def train_robot_detector(
 	print(f"[WEIGHTS] Copied to root: {root_best}")
 	print(f"[WEIGHTS] Copied to dir : {models_best}")
 
+	if export_trt:
+		try:
+			export_onnx_model(root_best, imgsz=imgsz)
+		except Exception as exc:
+			print(f"[WARN] ONNX export skipped/failed ({exc}).")
+
 	if export_trt and resolved_device.startswith("cuda"):
 		export_tensorrt_engine(root_best, imgsz=imgsz, device=resolved_device)
 
@@ -237,13 +283,21 @@ def parse_args():
 		default=None,
 		help="Path to a .pt weights file to export to TensorRT FP16 without training.",
 	)
+	parser.add_argument(
+		"--export-onnx",
+		type=str,
+		default=None,
+		help="Path to a .pt weights file to export to lightweight ONNX (.onnx) without training.",
+	)
 	return parser.parse_args()
 
 
 if __name__ == "__main__":
 	args = parse_args()
 	try:
-		if args.export_only:
+		if args.export_onnx:
+			export_onnx_model(Path(args.export_onnx), imgsz=args.imgsz)
+		elif args.export_only:
 			resolved_device = resolve_training_device(args.device)
 			if not resolved_device.startswith("cuda"):
 				raise RuntimeError(

@@ -1,22 +1,67 @@
 import os
 
+_VISION_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_WORKSPACE_ROOT = os.path.abspath(os.path.join(_VISION_DIR, ".."))
+
+
+def _load_dotenv() -> None:
+	"""Load key=value pairs from workspace .env into os.environ without external dependencies."""
+	env_path = os.path.join(_WORKSPACE_ROOT, ".env")
+	if not os.path.isfile(env_path):
+		return
+	try:
+		with open(env_path, "r", encoding="utf-8") as f:
+			for raw_line in f:
+				line = raw_line.strip()
+				if not line or line.startswith("#") or "=" not in line:
+					continue
+				key, val = line.split("=", 1)
+				key = key.strip()
+				val = val.strip()
+				if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+					val = val[1:-1]
+				if key and key not in os.environ:
+					os.environ[key] = val
+	except Exception:
+		pass
+
+
+_load_dotenv()
+
 LEFT_GPU = int(os.environ.get("LEFT_GPU", 0))
 RIGHT_GPU = int(os.environ.get("RIGHT_GPU", 0))
 
-# Can be an integer (camera index 0 or 1) or a string (e.g. "match.mp4")
-raw_video_source = os.environ.get("VIDEO_SOURCE")
-if raw_video_source is not None:
-	VIDEO_SOURCE = int(raw_video_source) if raw_video_source.isdigit() else raw_video_source
-elif os.path.exists("match.mp4"):
-	VIDEO_SOURCE = "match.mp4"
-else:
-	VIDEO_SOURCE = 1
 
-# Frame rates & encoding
+def _resolve_video_source():
+	raw = os.environ.get("VIDEO_SOURCE")
+	if raw is not None:
+		raw = raw.strip()
+		if raw.isdigit():
+			return int(raw)
+		if not os.path.exists(raw):
+			ws_cand = os.path.join(_WORKSPACE_ROOT, raw)
+			if os.path.exists(ws_cand):
+				return ws_cand
+		return raw
+	for cand in ("match.mp4", os.path.join(_WORKSPACE_ROOT, "match.mp4")):
+		if os.path.exists(cand):
+			return cand
+	return 1
+
+
+# Can be an integer (camera index 0 or 1), a V4L2 device (/dev/video0), an RTSP URL, or a file path
+VIDEO_SOURCE = _resolve_video_source()
+
+# Frame rates, resolutions & encoding
 TARGET_FPS = 60
-DETECTION_FPS = 20           # 20 Hz robot detection keeps CPU usage low while render pans at 60 FPS
+DETECTION_FPS = 60           # Frames per second to analyze per table (15 FPS default; <= 0 or None analyzes every new frame)
 JPEG_QUALITY = 78            # Clean MJPEG encoding with low latency
-MAX_OUTPUT_HEIGHT = 720      # Cap output height without upscaling smaller table crops
+STREAM_WIDTH = 1920          # Camera capture and stream/videowall output width
+STREAM_HEIGHT = 1080         # Camera capture and stream/videowall output height
+MAX_OUTPUT_WIDTH = STREAM_WIDTH    # Cap output width without upscaling smaller table crops
+MAX_OUTPUT_HEIGHT = STREAM_HEIGHT  # Cap output height without upscaling smaller table crops
+ANALYSIS_WIDTH = 1280        # Backend frame analysis width budget
+ANALYSIS_HEIGHT = 720        # Backend frame analysis height budget
 
 # Portrait downscaled detection grid matching FLL table aspect ratio (~1 : 1.8)
 DETECTION_WIDTH = 180
@@ -38,9 +83,14 @@ BORDER_MAX_SKIN_RATIO = 1.0
 CONFIRM_FRAMES = 2           # Consecutive detection ticks to confirm movement
 MAX_STEP_RATIO = 0.45        # Continuity preference radius ratio
 
-# Hold focus briefly when a moving robot pauses, while releasing cleanly when removed
-STOPPED_HOLD_SEC = 1.2       # Grace window to hold lock across brief pauses before unfocusing
-TARGET_SMOOTH_SPEED = 8.0    # Stage-1 60Hz target trajectory smoothing (removes 20Hz stepping)
+# Predictive Kalman tracking, velocity look-ahead & last-position hold
+STOPPED_HOLD_SEC = 1.2       # Brief detection hold before marking state as holding
+LAST_POS_HOLD_SEC = 15.0     # Keep camera zoomed on last known position for 15s when stopped/occluded
+PREDICT_LEAD_SEC = 0.30      # Look-ahead horizon in seconds along robot velocity vector
+PREDICT_MAX_LEAD_RATIO = 0.18  # Max look-ahead offset as fraction of zoom window size
+PREDICT_MIN_SPEED_RATIO = 0.05  # Minimum speed (table-sizes/sec) before applying look-ahead
+VEL_DAMP_RATE = 6.0          # Exponential velocity damping (1/s) when robot stops or disappears
+TARGET_SMOOTH_SPEED = 10.0   # Stage-1 60Hz target trajectory smoothing
 PAN_SPEED = 6.5              # Stage-2 fluid-head camera pan speed
 ZOOM_SPEED = 4.5             # Stage-2 smooth optical zoom speed
 PAN_DEADZONE_RATIO = 0.012   # Ignore sub-1.2% contour micro-wobble
@@ -54,6 +104,6 @@ ROBOT_ZOOM_W = 0.64          # Fraction of table width when zoomed in on active/
 ROBOT_ZOOM_ASPECT = 1.08     # Height/Width ratio of zoomed window (matches Video Wall pane)
 ROBOT_ZOOM_H_MAX = 0.64      # Maximum height fraction when zoomed in
 
-# YOLO26x detector settings (end-to-end NMS-free inference)
-YOLO_IMGSZ = 1280
-YOLO_CONF = 0.55
+# YOLO / ONNX detector settings
+YOLO_IMGSZ = int(os.environ.get("YOLO_IMGSZ", "640"))
+YOLO_CONF = float(os.environ.get("YOLO_CONF", "0.55"))

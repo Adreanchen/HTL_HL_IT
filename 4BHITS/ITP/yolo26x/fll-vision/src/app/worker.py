@@ -1,6 +1,5 @@
 import ctypes
-import math
-from multiprocessing import Process
+import multiprocessing
 from multiprocessing.shared_memory import SharedMemory
 import os
 import struct
@@ -14,32 +13,89 @@ import numpy as np
 
 from src.tools.video_source import VideoSource, enable_high_res_timer
 
-from .calibration import DEFAULT_TABLE_ROIS, sanitize_table_rois
+from .calibration import DEFAULT_TABLE_ROIS, encode_raw_frame_jpeg, sanitize_table_rois
 from .config import (
+	ANALYSIS_HEIGHT,
+	ANALYSIS_WIDTH,
 	DETECTION_FPS,
 	JPEG_QUALITY,
 	MAX_OUTPUT_HEIGHT,
-	PAN_DEADZONE_RATIO,
-	PAN_SPEED,
-	ROBOT_ZOOM_ASPECT,
-	ROBOT_ZOOM_H_MAX,
-	ROBOT_ZOOM_W,
+	MAX_OUTPUT_WIDTH,
 	STOPPED_HOLD_SEC,
+	STREAM_HEIGHT,
+	STREAM_WIDTH,
 	TARGET_FPS,
-	TARGET_SMOOTH_SPEED,
-	ZOOM_SPEED,
 )
 from .detector import AutoEnhancer, DetectorHybrid
+from .sources import describe_source
 from .stream import HEADER_STRUCT, JPEG_SLOT_BYTES
+from .tracker import CameraState, PredictiveCameraTracker
 
-MAX_FRAME_W = 1920
-MAX_FRAME_H = 1080
+MAX_FRAME_W = STREAM_WIDTH
+MAX_FRAME_H = STREAM_HEIGHT
 FRAME_SHM_BYTES = MAX_FRAME_W * MAX_FRAME_H * 3
 OUT_SHM_BYTES = 16 + 2 * JPEG_SLOT_BYTES
 
 # Control block: stop_flag(i), ctrl_viewers(i), reset_seq(i), frame_seq(q), frame_w(i), frame_h(i), 8 ROI doubles
 CTRL_STRUCT = struct.Struct("<iiiqii8d")
 CTRL_SHM_BYTES = 128
+
+
+def _get_detection_timing(detection_fps: Optional[float], stopped_hold_sec: float) -> tuple[float, float]:
+	"""Return (det_interval, det_hold_sec), guarding non-positive/None DETECTION_FPS and low-FPS hold gaps."""
+	if detection_fps is not None and detection_fps > 0:
+		det_interval = 1.0 / float(detection_fps)
+		det_hold_sec = max(stopped_hold_sec, det_interval * 1.5)
+	else:
+		det_interval = 0.0
+		det_hold_sec = stopped_hold_sec
+	return det_interval, det_hold_sec
+
+
+def _compute_analysis_size(
+	table_w: int,
+	table_h: int,
+	frame_w: int,
+	frame_h: int,
+	max_w: int = ANALYSIS_WIDTH,
+	max_h: int = ANALYSIS_HEIGHT,
+) -> tuple[int, int]:
+	"""Compute proportional analysis size within the full-frame ANALYSIS_WIDTH x ANALYSIS_HEIGHT budget."""
+	if max_w > 0 and max_h > 0 and frame_w > 0 and frame_h > 0:
+		scale = min(1.0, max_w / float(frame_w), max_h / float(frame_h))
+	else:
+		scale = 1.0
+	if scale >= 1.0:
+		return table_w, table_h
+	aw = max(4, min(table_w, int(round(table_w * scale))))
+	ah = max(4, min(table_h, int(round(table_h * scale))))
+	return aw, ah
+
+
+def _scale_bbox_from_analysis(
+	bbox,
+	analysis_w: int,
+	analysis_h: int,
+	table_w: int,
+	table_h: int,
+):
+	"""Map a detection bbox (x, y, w, h) from analysis resolution back to table_view coordinates."""
+	if bbox is None:
+		return None
+	bx, by, bw, bh = bbox
+	if analysis_w == table_w and analysis_h == table_h:
+		x = max(0, min(table_w - 1, int(round(bx))))
+		y = max(0, min(table_h - 1, int(round(by))))
+		w = max(1, min(table_w - x, int(round(bw))))
+		h = max(1, min(table_h - y, int(round(bh))))
+		return (x, y, w, h)
+	sx = table_w / float(max(1, analysis_w))
+	sy = table_h / float(max(1, analysis_h))
+	x = max(0, min(table_w - 1, int(round(bx * sx))))
+	y = max(0, min(table_h - 1, int(round(by * sy))))
+	w = max(1, min(table_w - x, int(round(bw * sx))))
+	h = max(1, min(table_h - y, int(round(bh * sy))))
+	return (x, y, w, h)
 
 
 def _is_parent_alive(parent_pid: int) -> bool:
@@ -80,33 +136,33 @@ def _write_jpeg_slot(shm: SharedMemory, seq: int, jpeg_bytes: bytes) -> int:
 
 def _render_views(
 	table_img: np.ndarray,
-	cam_x: float,
-	cam_y: float,
-	cur_win_w: float,
-	cur_win_h: float,
+	cam_state: CameraState,
 	bbox,
 	need_control_view: bool,
 	enhancer: Optional[AutoEnhancer] = None,
 ):
 	"""
 	Returns (wall_img, ctrl_img):
-	- wall_img: Clean zoomed-in broadcast view for the Video Wall (auto-enhanced, no tracking rectangle).
-	- ctrl_img: Full-table Control Panel monitor view with bright green rectangle on the tracked robot.
+	- wall_img: Clean zoomed-in broadcast view for the Video Wall (auto-enhanced, no tracking overlays).
+	- ctrl_img: Full-table Control Panel monitor view with robot rectangle, prediction aim crosshair & status.
 	"""
 	t_h, t_w = table_img.shape[:2]
 
-	win_w = max(64, min(t_w, int(round(cur_win_w))))
-	win_h = max(64, min(t_h, int(round(cur_win_h))))
+	win_w = max(64, min(t_w, int(round(cam_state.win_w))))
+	win_h = max(64, min(t_h, int(round(cam_state.win_h))))
 
 	if win_w >= t_w - 2 and win_h >= t_h - 2:
 		wx, wy, win_w, win_h = 0, 0, t_w, t_h
 		cropped = table_img
 	else:
-		wx, wy = _get_safe_window(cam_x, cam_y, t_w, t_h, win_w, win_h)
+		wx, wy = _get_safe_window(cam_state.cam_x, cam_state.cam_y, t_w, t_h, win_w, win_h)
 		cropped = table_img[wy : wy + win_h, wx : wx + win_w]
 
 	target_h = min(t_h, MAX_OUTPUT_HEIGHT)
 	target_w = max(64, int(round(target_h * (win_w / float(max(1, win_h))))))
+	if target_w > MAX_OUTPUT_WIDTH:
+		target_w = MAX_OUTPUT_WIDTH
+		target_h = min(MAX_OUTPUT_HEIGHT, max(64, int(round(target_w * (win_h / float(max(1, win_w)))))))
 
 	if cropped.shape[1] != target_w or cropped.shape[0] != target_h:
 		wall_img = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
@@ -129,10 +185,11 @@ def _render_views(
 	if enhancer is not None:
 		ctrl_img = enhancer.apply(ctrl_img)
 
+	sx = ctrl_w / float(max(1, t_w))
+	sy = ctrl_h / float(max(1, t_h))
+
 	if bbox is not None:
 		bx, by, bw, bh = bbox
-		sx = ctrl_w / float(max(1, t_w))
-		sy = ctrl_h / float(max(1, t_h))
 		rx1 = max(2, int(round(bx * sx)))
 		ry1 = max(2, int(round(by * sy)))
 		rx2 = min(ctrl_w - 3, int(round((bx + bw) * sx)))
@@ -141,6 +198,23 @@ def _render_views(
 		# High-contrast dark outline + bright green rectangle around the tracked/stopped LEGO robot
 		cv2.rectangle(ctrl_img, (rx1 - 1, ry1 - 1), (rx2 + 1, ry2 + 1), (10, 15, 10), 5)
 		cv2.rectangle(ctrl_img, (rx1, ry1), (rx2, ry2), (0, 240, 75), 3)
+
+	if cam_state.mode in ("tracking", "holding"):
+		px = max(4, min(ctrl_w - 5, int(round(cam_state.pred_x * sx))))
+		py = max(4, min(ctrl_h - 5, int(round(cam_state.pred_y * sy))))
+		marker_color = (255, 210, 0) if cam_state.mode == "tracking" else (0, 185, 255)
+		if bbox is not None:
+			bx, by, bw, bh = bbox
+			rcx = max(4, min(ctrl_w - 5, int(round((bx + bw * 0.5) * sx))))
+			rcy = max(4, min(ctrl_h - 5, int(round((by + bh * 0.5) * sy))))
+			if abs(px - rcx) + abs(py - rcy) >= 6:
+				cv2.arrowedLine(ctrl_img, (rcx, rcy), (px, py), (255, 210, 0), 2, tipLength=0.35)
+		cv2.drawMarker(ctrl_img, (px, py), marker_color, markerType=cv2.MARKER_CROSS, markerSize=14, thickness=2)
+
+		tag = "TRACK + PREDICT" if cam_state.mode == "tracking" else "HOLD LAST POS"
+		tag_bg = (15, 23, 42)
+		cv2.rectangle(ctrl_img, (8, 8), (154, 30), tag_bg, -1)
+		cv2.putText(ctrl_img, tag, (14, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, marker_color, 1, cv2.LINE_AA)
 
 	return wall_img, ctrl_img
 
@@ -171,6 +245,7 @@ def side_worker_process(
 	shared_det = {
 		"bbox": None,
 		"last_seen": 0.0,
+		"det_seq": 0,
 		"running": True,
 	}
 
@@ -194,12 +269,14 @@ def side_worker_process(
 		y2 = max(y1 + 4, min(fh, int(fh * roi[3])))
 		return raw_buffer[y1:y2, x1:x2]
 
+	det_interval, det_hold_sec = _get_detection_timing(DETECTION_FPS, STOPPED_HOLD_SEC)
+
 	def detection_loop():
 		detector = DetectorHybrid()
-		det_interval = 1.0 / DETECTION_FPS
 		last_seq = -1
 		active_roi = None
 		active_reset_seq = None
+		active_analysis_size = None
 		logged_error = False
 
 		while shared_det["running"]:
@@ -212,14 +289,26 @@ def side_worker_process(
 					time.sleep(0.005)
 					continue
 
-				if active_roi != roi or active_reset_seq != reset_seq:
-					is_reset_only = active_roi == roi and active_reset_seq is not None
+				table_slice = slice_table(fw, fh, roi)
+				t_h, t_w = table_slice.shape[:2]
+				aw, ah = _compute_analysis_size(t_w, t_h, fw, fh)
+
+				if active_roi is None:
 					active_roi = roi
 					active_reset_seq = reset_seq
-					if not is_reset_only:
-						detector = DetectorHybrid()
-					else:
-						detector.reset()
+					active_analysis_size = (aw, ah)
+				elif active_roi != roi:
+					active_roi = roi
+					active_reset_seq = reset_seq
+					active_analysis_size = (aw, ah)
+					detector = DetectorHybrid()
+					with state_lock:
+						shared_det["bbox"] = None
+						shared_det["last_seen"] = 0.0
+				elif active_reset_seq != reset_seq or active_analysis_size != (aw, ah):
+					active_reset_seq = reset_seq
+					active_analysis_size = (aw, ah)
+					detector.reset()
 					with state_lock:
 						shared_det["bbox"] = None
 						shared_det["last_seen"] = 0.0
@@ -229,15 +318,20 @@ def side_worker_process(
 					continue
 
 				last_seq = seq
-				table_copy = slice_table(fw, fh, roi).copy()
-				bbox = detector.detect(table_copy)
+				if (aw, ah) != (t_w, t_h):
+					analysis_frame = cv2.resize(table_slice, (aw, ah), interpolation=cv2.INTER_AREA)
+				else:
+					analysis_frame = table_slice.copy()
+				det_bbox = detector.detect(analysis_frame)
+				bbox = _scale_bbox_from_analysis(det_bbox, aw, ah, t_w, t_h)
 
 				now = time.perf_counter()
 				with state_lock:
 					if bbox is not None:
 						shared_det["bbox"] = bbox
 						shared_det["last_seen"] = now
-					elif shared_det["bbox"] is not None and (now - shared_det["last_seen"]) > STOPPED_HOLD_SEC:
+						shared_det["det_seq"] += 1
+					elif shared_det["bbox"] is not None and (now - shared_det["last_seen"]) > det_hold_sec:
 						shared_det["bbox"] = None
 			except Exception:
 				if not logged_error:
@@ -245,9 +339,10 @@ def side_worker_process(
 					traceback.print_exc()
 				time.sleep(0.01)
 
-			elapsed = time.perf_counter() - t0
-			if elapsed < det_interval:
-				time.sleep(det_interval - elapsed)
+			if det_interval > 0.0:
+				elapsed = time.perf_counter() - t0
+				if elapsed < det_interval:
+					time.sleep(det_interval - elapsed)
 
 	det_thread = threading.Thread(target=detection_loop, daemon=True)
 	det_thread.start()
@@ -256,20 +351,15 @@ def side_worker_process(
 		frame_interval = 1.0 / TARGET_FPS
 		encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
 		stream_enhancer = AutoEnhancer()
-
-		cam_x: Optional[float] = None
-		cam_y: Optional[float] = None
-		cur_win_w: Optional[float] = None
-		cur_win_h: Optional[float] = None
-		smooth_tx: Optional[float] = None
-		smooth_ty: Optional[float] = None
-		anchor_tx: Optional[float] = None
-		anchor_ty: Optional[float] = None
+		cam_tracker = PredictiveCameraTracker()
 
 		last_rendered_seq: int = -1
 		last_enhance_seq: int = -1
 		last_ctrl_viewers: int = 0
 		last_bbox = None
+		last_mode = "idle"
+		last_det_seq: int = -1
+		last_reset_seq: int = -1
 		wall_seq: int = 0
 		ctrl_seq: int = 0
 		active_roi = None
@@ -286,7 +376,7 @@ def side_worker_process(
 				if not _is_parent_alive(parent_pid):
 					break
 
-			stop_flag, ctrl_viewers, _, seq, fw, fh, roi = read_ctrl()
+			stop_flag, ctrl_viewers, reset_seq, seq, fw, fh, roi = read_ctrl()
 			if stop_flag != 0:
 				break
 			if seq <= 0 or fw <= 0 or fh <= 0:
@@ -296,12 +386,10 @@ def side_worker_process(
 			table_view = slice_table(fw, fh, roi)
 			t_h, t_w = table_view.shape[:2]
 
-			if cam_x is None or cur_win_w is None or active_roi != roi:
+			if active_roi != roi or reset_seq != last_reset_seq:
 				active_roi = roi
-				cam_x, cam_y = t_w * 0.5, t_h * 0.5
-				smooth_tx, smooth_ty = cam_x, cam_y
-				anchor_tx, anchor_ty = cam_x, cam_y
-				cur_win_w, cur_win_h = float(t_w), float(t_h)
+				last_reset_seq = reset_seq
+				cam_tracker.reset(t_w, t_h)
 				last_rendered_seq = -1
 
 			# Update automatic brightness/contrast/white-balance LUT every 3rd camera frame
@@ -310,66 +398,42 @@ def side_worker_process(
 				stream_enhancer.update_from_sample(table_view)
 
 			with state_lock:
+				det_seq = shared_det["det_seq"]
+				raw_bbox = shared_det["bbox"]
+				last_seen = shared_det["last_seen"]
 				bbox = (
-					shared_det["bbox"]
-					if (shared_det["bbox"] is not None and (t0 - shared_det["last_seen"]) <= STOPPED_HOLD_SEC)
+					raw_bbox
+					if (raw_bbox is not None and (t0 - last_seen) <= det_hold_sec)
 					else None
 				)
 
-			if bbox is not None:
-				bx, by, bw, bh = bbox
-				raw_tx = bx + bw * 0.5
-				raw_ty = by + bh * 0.5
+			if det_seq != last_det_seq and raw_bbox is not None:
+				last_det_seq = det_seq
+				bx, by, bw, bh = raw_bbox
+				cam_tracker.observe(bx + bw * 0.5, by + bh * 0.5, t_w, t_h, t0)
 
-				# Spatial deadzone eliminates micro-twitch when robot is stopped or driving straight
-				deadzone_px = max(5.0, min(t_w, t_h) * PAN_DEADZONE_RATIO)
-				if anchor_tx is None or math.hypot(raw_tx - anchor_tx, raw_ty - anchor_ty) > deadzone_px:
-					anchor_tx, anchor_ty = raw_tx, raw_ty
-
-				# Constant-size zoom window prevents contour-size zoom breathing/pumping
-				target_win_w = float(max(64.0, min(float(t_w), t_w * ROBOT_ZOOM_W)))
-				desired_h = min(t_h * ROBOT_ZOOM_H_MAX, target_win_w * ROBOT_ZOOM_ASPECT)
-				target_win_h = float(max(64.0, min(float(t_h), desired_h)))
-			else:
-				anchor_tx = t_w * 0.5
-				anchor_ty = t_h * 0.5
-				target_win_w = float(t_w)
-				target_win_h = float(t_h)
-
-			# Stage 1: Smooth target trajectory at 60 FPS (removes 20Hz stepping)
-			t_alpha = 1.0 - math.exp(-TARGET_SMOOTH_SPEED * dt)
-			smooth_tx += (anchor_tx - smooth_tx) * t_alpha
-			smooth_ty += (anchor_ty - smooth_ty) * t_alpha
-
-			# Stage 2: Fluid-head camera pan & optical zoom
-			pan_alpha = 1.0 - math.exp(-PAN_SPEED * dt)
-			zoom_alpha = 1.0 - math.exp(-ZOOM_SPEED * dt)
-			cam_x += (smooth_tx - cam_x) * pan_alpha
-			cam_y += (smooth_ty - cam_y) * pan_alpha
-			cur_win_w += (target_win_w - cur_win_w) * zoom_alpha
-			cur_win_h += (target_win_h - cur_win_h) * zoom_alpha
-
-			is_animating = (
-				abs(smooth_tx - cam_x) > 0.4
-				or abs(smooth_ty - cam_y) > 0.4
-				or abs(target_win_w - cur_win_w) > 0.6
-				or abs(target_win_h - cur_win_h) > 0.6
-			)
+			cam_state = cam_tracker.step(t_w, t_h, dt, t0)
 
 			need_ctrl = ctrl_viewers > 0
 			ctrl_just_opened = need_ctrl and last_ctrl_viewers == 0
 			bbox_changed = bbox != last_bbox
+			mode_changed = cam_state.mode != last_mode
 			last_ctrl_viewers = ctrl_viewers
 			last_bbox = bbox
+			last_mode = cam_state.mode
 
-			if seq != last_rendered_seq or is_animating or wall_seq == 0 or ctrl_just_opened or bbox_changed:
+			if (
+				seq != last_rendered_seq
+				or cam_state.is_animating
+				or wall_seq == 0
+				or ctrl_just_opened
+				or bbox_changed
+				or mode_changed
+			):
 				last_rendered_seq = seq
 				wall_img, ctrl_img = _render_views(
 					table_view,
-					cam_x,
-					cam_y,
-					cur_win_w,
-					cur_win_h,
+					cam_state,
 					bbox,
 					need_control_view=need_ctrl,
 					enhancer=stream_enhancer,
@@ -412,7 +476,9 @@ class VisionPipeline:
 		right_broadcaster,
 		left_control_broadcaster,
 		right_control_broadcaster,
+		raw_control_broadcaster=None,
 		initial_rois=None,
+		workspace_root: Optional[str] = None,
 	):
 		self.source_path = source_path
 		self.left_gpu = left_gpu
@@ -421,12 +487,22 @@ class VisionPipeline:
 		self.right_broadcaster = right_broadcaster
 		self.left_control_broadcaster = left_control_broadcaster
 		self.right_control_broadcaster = right_control_broadcaster
+		self.raw_control_broadcaster = raw_control_broadcaster
+		self.workspace_root = workspace_root or os.path.abspath(
+			os.path.join(os.path.dirname(__file__), "..", "..", "..")
+		)
 
 		self._rois = sanitize_table_rois(initial_rois or DEFAULT_TABLE_ROIS)
 		self._lock = threading.Lock()
+		self._source_op_lock = threading.Lock()
 		self._source: Optional[VideoSource] = None
+		self._source_gen = 0
+		self._source_connected = False
+		self._source_error: Optional[str] = None
 		self._running = False
 		self._ctrl_viewers = 0
+		self._raw_viewers = 0
+		self._raw_encode_last_t = 0.0
 		self._reset_seq = 0
 		self._frame_seq = 0
 		self._frame_w = 0
@@ -473,6 +549,18 @@ class VisionPipeline:
 			if self._running:
 				self._write_ctrl(stop_flag=0)
 
+	def adjust_raw_viewers(self, delta: int) -> None:
+		latest = None
+		with self._lock:
+			prev = self._raw_viewers
+			self._raw_viewers = max(0, self._raw_viewers + delta)
+			if delta > 0 and prev == 0 and self._latest_frame is not None:
+				latest = self._latest_frame.copy()
+		if latest is not None and self.raw_control_broadcaster is not None:
+			jpeg_bytes = encode_raw_frame_jpeg(latest, max_width=960)
+			if jpeg_bytes:
+				self.raw_control_broadcaster.update_jpeg(jpeg_bytes)
+
 	def reset_tracking(self) -> None:
 		with self._lock:
 			self._reset_seq += 1
@@ -494,6 +582,58 @@ class VisionPipeline:
 		with self._lock:
 			return self._latest_frame.copy() if self._latest_frame is not None else None
 
+	def get_source_status(self) -> dict:
+		with self._lock:
+			src = self.source_path
+			connected = self._source_connected
+			fw, fh = self._frame_w, self._frame_h
+			err = self._source_error
+		info = describe_source(src, self.workspace_root)
+		info["connected"] = bool(connected)
+		info["resolution"] = [fw, fh] if (fw > 0 and fh > 0) else None
+		info["error"] = err
+		return info
+
+	def switch_source(self, new_source) -> dict:
+		"""Hot-swaps the active camera or video source while the pipeline keeps running."""
+		with self._source_op_lock:
+			with self._lock:
+				self._source_gen += 1
+				old_source = self._source
+				self._source = None
+				self._source_connected = False
+				self._source_error = None
+				self._latest_frame = None
+				self._frame_seq = 0
+				self._reset_seq += 1
+				if self._running:
+					self._write_ctrl(stop_flag=0)
+
+			if old_source is not None:
+				try:
+					old_source.release()
+				except Exception:
+					pass
+
+			with self._lock:
+				self.source_path = new_source
+
+			try:
+				src_obj = VideoSource(new_source, on_frame=self._on_camera_frame, allow_fallback=False)
+			except Exception as exc:
+				with self._lock:
+					self._source_error = str(exc)
+					self._source_connected = False
+				raise RuntimeError(f"Could not open source '{new_source}': {exc}") from exc
+
+			with self._lock:
+				self._source = src_obj
+				self.source_path = src_obj.source
+				self._source_connected = True
+				self._source_error = None
+
+			return self.get_source_status()
+
 	def _on_camera_frame(self, frame: np.ndarray, frame_id: int) -> None:
 		if not self._running or self._frame_array is None:
 			return
@@ -509,13 +649,26 @@ class VisionPipeline:
 			w, h = int(w * scale), int(h * scale)
 			frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
 
+		encode_raw = False
 		with self._lock:
 			self._latest_frame = frame
+			self._source_connected = True
+			self._source_error = None
 			self._frame_array[:h, :w, :] = frame
 			self._frame_w = w
 			self._frame_h = h
 			self._frame_seq = frame_id
 			self._write_ctrl(stop_flag=0)
+			if self.raw_control_broadcaster is not None and self._raw_viewers > 0:
+				now = time.perf_counter()
+				if (now - self._raw_encode_last_t) >= 0.065:
+					self._raw_encode_last_t = now
+					encode_raw = True
+
+		if encode_raw and self.raw_control_broadcaster is not None:
+			jpeg_bytes = encode_raw_frame_jpeg(frame, max_width=960)
+			if jpeg_bytes:
+				self.raw_control_broadcaster.update_jpeg(jpeg_bytes)
 
 	def start(self) -> None:
 		if self._running:
@@ -548,7 +701,8 @@ class VisionPipeline:
 		self.right_control_broadcaster.attach_shared_memory(self._right_ctrl_out_shm)
 
 		parent_pid = os.getpid()
-		p_left = Process(
+		mp_ctx = multiprocessing.get_context("spawn")
+		p_left = mp_ctx.Process(
 			target=side_worker_process,
 			args=(
 				"left",
@@ -561,7 +715,7 @@ class VisionPipeline:
 			),
 			daemon=True,
 		)
-		p_right = Process(
+		p_right = mp_ctx.Process(
 			target=side_worker_process,
 			args=(
 				"right",
@@ -578,25 +732,47 @@ class VisionPipeline:
 		p_right.start()
 		self._processes = [p_left, p_right]
 
-		threading.Thread(target=self._init_source, daemon=True).start()
+		with self._lock:
+			gen = self._source_gen
+		threading.Thread(target=self._init_source, args=(gen,), daemon=True).start()
 
-	def _init_source(self) -> None:
+	def _init_source(self, gen: int) -> None:
 		while self._running:
+			with self._lock:
+				if gen != self._source_gen:
+					return
+				target = self.source_path
 			try:
-				self._source = VideoSource(self.source_path, on_frame=self._on_camera_frame)
+				src_obj = VideoSource(target, on_frame=self._on_camera_frame, allow_fallback=True)
+				with self._lock:
+					if gen != self._source_gen or not self._running:
+						src_obj.release()
+						return
+					self._source = src_obj
+					self.source_path = src_obj.source
+					self._source_connected = True
+					self._source_error = None
 				break
-			except Exception:
+			except Exception as exc:
+				with self._lock:
+					if gen != self._source_gen:
+						return
+					self._source_error = str(exc)
+					self._source_connected = False
 				time.sleep(1.0)
 
 	def stop(self) -> None:
 		self._running = False
 		with self._lock:
+			self._source_gen += 1
 			self._write_ctrl(stop_flag=1)
 
 		self.left_broadcaster.stop()
 		self.right_broadcaster.stop()
 		self.left_control_broadcaster.stop()
 		self.right_control_broadcaster.stop()
+		if self.raw_control_broadcaster is not None:
+			self.raw_control_broadcaster.stop()
 
 		if self._source is not None:
 			try:

@@ -1,0 +1,17 @@
+# Optional Heavy Training & TensorRT Export Requirements (~2.5-3.5 GB with CUDA)
+# Install PyTorch for your hardware first (CUDA / CPU / MPS), then:
+#   pip install -r requirements-train.txt
+
+-r requirements.txt
+
+# Deep Learning & Training (YOLO / Ultralytics + PyTorch)
+torch>=2.5.0
+torchvision>=0.20.0
+ultralytics>=8.4.200
+
+# ONNX / TensorRT Export
+onnx>=1.16.0
+onnxslim>=0.1.31
+
+# GUI support for standalone OpenCV window (`python run.py track`)
+opencv-python>=4.10.0

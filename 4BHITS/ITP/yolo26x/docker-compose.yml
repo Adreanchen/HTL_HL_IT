@@ -1,0 +1,40 @@
+services:
+  fll-tracker:
+    build:
+      context: .
+      # Default slim (~350 MB ONNX Runtime) image; switch to Dockerfile.dgx for NVIDIA DGX Spark TensorRT
+      dockerfile: ${DOCKERFILE:-Dockerfile}
+    image: fll-yolo-vision:latest
+    container_name: fll-yolo26x
+    restart: unless-stopped
+
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"  # Video Wall / OBS Display
+      - "${BACKEND_PORT:-8002}:8002"   # Secure Control Studio, REST API, WebSocket & MJPEG
+
+    environment:
+      VIDEO_SOURCE: ${VIDEO_SOURCE:-0}
+      LEFT_GPU: ${LEFT_GPU:-0}
+      RIGHT_GPU: ${RIGHT_GPU:-0}
+      SERVE_STATIC_FRONTEND: "1"
+      TZ: ${TZ:-Europe/Vienna}
+      CONTROL_PASSWORD: ${CONTROL_PASSWORD:-}
+      CONTROL_PASSWORD_HASH: ${CONTROL_PASSWORD_HASH:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+
+    # Uncomment to pass USB webcam(s) into the container:
+    # group_add:
+    #   - video
+    # devices:
+    #   - /dev/video0:/dev/video0
+    #   - /dev/video1:/dev/video1
+
+    volumes:
+      - ./models:/app/models
+      - ./videos:/app/videos
+      - ./dataset:/app/dataset
+      - ./runs:/app/runs
+      - ./teams.txt:/app/teams.txt
+      - ./fll-vision/match_state.json:/app/fll-vision/match_state.json

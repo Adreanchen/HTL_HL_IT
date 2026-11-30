@@ -16,6 +16,7 @@ const App = () => {
 		teamNames,
 		teamNameList,
 		timerState,
+		videoWallFraming,
 		updateTeamsRemote,
 		updateTeamListRemote,
 		startTimerRemote,
@@ -56,6 +57,7 @@ const App = () => {
 				<MatchStreamPage
 					teamNames={teamNames}
 					timerState={timerState}
+					videoWallFraming={videoWallFraming}
 					onRequestStart={startTimerRemote}
 					onRequestReset={resetTimerRemote}
 					goToTeamSelect={() => setPage(Page.TEAM_SELECT)}

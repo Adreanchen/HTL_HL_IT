@@ -1,21 +1,16 @@
-# Unified Requirements for FLL Vision Backend & YOLO26x GPU Robot Tracker
---extra-index-url https://download.pytorch.org/whl/cu130
+# Lightweight Runtime Requirements for FLL Vision Backend & ONNX Robot Tracker (~65 MB)
+# Python 3.15+ runs ONNX inference natively via OpenCV DNN (`cv2.dnn`) with zero extra ML packages.
+# For training new YOLO models or TensorRT FP16 export, also install: pip install -r requirements-train.txt
 
-# GPU / Deep Learning (YOLO26x + CUDA 13.0 / NVIDIA DGX Spark Blackwell GB10)
-torch>=2.7.0
-torchvision>=0.22.0
-ultralytics>=8.4.215
-
-# TensorRT / ONNX Export (install `tensorrt` for TensorRT FP16 export on CUDA/DGX Spark)
-onnx>=1.16.0
-onnxslim>=0.1.31
+# Optional ONNX Runtime acceleration on Python < 3.15
+onnxruntime>=1.19.0; python_version < "3.15"
 
 # Computer Vision & Math
-numpy==1.26.4
-opencv-contrib-python>=4.10.0
+numpy>=1.26.4
+opencv-python-headless>=4.10.0
 PyYAML>=6.0.1
 
 # Web Stream & Remote Control Server (fll-vision)
-fastapi
-uvicorn
-websockets
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+websockets>=12.0

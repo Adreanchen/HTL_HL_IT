@@ -2,19 +2,20 @@
   "red": "TechnoTitans",
   "blue": "LegoWizards",
   "preCountEnabled": false,
+  "videoWallFraming": "cover",
   "tablesCalibrated": true,
   "tableRois": {
     "left": {
-      "x1": 0.2586,
-      "y1": 0.1425,
-      "x2": 0.5082,
-      "y2": 0.9444
+      "x1": 0.2287,
+      "y1": 0.122,
+      "x2": 0.5114,
+      "y2": 0.9275
     },
     "right": {
-      "x1": 0.5302,
-      "y1": 0.1449,
-      "x2": 0.7929,
-      "y2": 0.9663
+      "x1": 0.5191,
+      "y1": 0.1152,
+      "x2": 0.8183,
+      "y2": 0.9472
     }
   }
 }

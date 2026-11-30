@@ -1,6 +1,8 @@
 import { BACKEND_HTTP_URL, BACKEND_WS_URL, TeamColor } from "constants";
 import { useCallback, useEffect, useState } from "react";
 
+const VALID_FRAMING_MODES = ["ambient", "fit", "cover"];
+
 const useMatchState = () => {
 	const [teamNames, setTeamNames] = useState({
 		[TeamColor.RED]: "Red Team",
@@ -8,6 +10,7 @@ const useMatchState = () => {
 	});
 	const [teamNameList, setTeamNameList] = useState([]);
 	const [timerState, setTimerState] = useState(null);
+	const [videoWallFraming, setVideoWallFraming] = useState("ambient");
 
 	const applySnapshot = useCallback((snapshot) => {
 		if (!snapshot || typeof snapshot !== "object") {
@@ -53,6 +56,13 @@ const useMatchState = () => {
 				}
 				return nextTimer;
 			});
+		}
+
+		if (typeof snapshot.videoWallFraming === "string") {
+			const nextMode = VALID_FRAMING_MODES.includes(snapshot.videoWallFraming)
+				? snapshot.videoWallFraming
+				: "ambient";
+			setVideoWallFraming((prev) => (prev === nextMode ? prev : nextMode));
 		}
 	}, []);
 
@@ -184,6 +194,7 @@ const useMatchState = () => {
 		setTeamNames,
 		teamNameList,
 		timerState,
+		videoWallFraming,
 		updateTeamsRemote,
 		updateTeamListRemote,
 		startTimerRemote,

@@ -5,7 +5,7 @@ import threading
 from typing import Callable, Optional, Tuple
 from fastapi.responses import StreamingResponse
 
-JPEG_SLOT_BYTES = 524288
+JPEG_SLOT_BYTES = 1048576  # 1 MB per slot for 1080p JPEG frames
 HEADER_STRUCT = struct.Struct("<qi")
 
 

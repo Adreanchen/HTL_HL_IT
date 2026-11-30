@@ -20,6 +20,7 @@ STATE_JSON_PATH = os.path.join(FLL_VISION_DIR, "match_state.json")
 
 DEFAULT_MATCH_DURATION = 150
 DEFAULT_PRE_COUNT_DURATION = 10
+VALID_FRAMING_MODES = ("ambient", "fit", "cover")
 
 
 class MatchStateManager:
@@ -37,6 +38,9 @@ class MatchStateManager:
 		self._red_team: str = str(saved.get("red") or "").strip() or default_red
 		self._blue_team: str = str(saved.get("blue") or "").strip() or default_blue
 		self._pre_count_enabled: bool = bool(saved.get("preCountEnabled", True))
+
+		saved_framing = str(saved.get("videoWallFraming") or "ambient").strip().lower()
+		self._video_wall_framing: str = saved_framing if saved_framing in VALID_FRAMING_MODES else "ambient"
 
 		self._tables_calibrated: bool = bool(saved.get("tablesCalibrated", False))
 		self._table_rois: dict = sanitize_table_rois(saved.get("tableRois") or DEFAULT_TABLE_ROIS)
@@ -82,6 +86,7 @@ class MatchStateManager:
 			"red": self._red_team,
 			"blue": self._blue_team,
 			"preCountEnabled": self._pre_count_enabled,
+			"videoWallFraming": self._video_wall_framing,
 			"tablesCalibrated": self._tables_calibrated,
 			"tableRois": self._table_rois,
 		}
@@ -120,6 +125,17 @@ class MatchStateManager:
 			self._save_state()
 			return self.get_snapshot()
 
+	def set_video_wall_framing(self, mode: str) -> dict:
+		cleaned = (mode or "").strip().lower()
+		if cleaned not in VALID_FRAMING_MODES:
+			raise ValueError(f"Invalid framing mode '{mode}'. Choose from: {', '.join(VALID_FRAMING_MODES)}")
+		with self._lock:
+			if self._video_wall_framing != cleaned:
+				self._video_wall_framing = cleaned
+				self._version += 1
+				self._save_state()
+			return self.get_snapshot()
+
 	def get_snapshot(self) -> dict:
 		with self._lock:
 			now = time.time()
@@ -135,6 +151,7 @@ class MatchStateManager:
 					"blue": self._blue_team,
 				},
 				"teamList": list(self._team_list),
+				"videoWallFraming": self._video_wall_framing,
 				"timer": {
 					"status": self._timer_status,
 					"actionId": self._timer_action_id,

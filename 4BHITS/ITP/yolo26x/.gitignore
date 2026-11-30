@@ -4,9 +4,10 @@ __pycache__/
 *$py.class
 
 # Distribution / packaging
-build/
 dist/
 *.egg-info/
+!fll-robot-game-livestream/dist/
+!fll-robot-game-livestream/dist/**
 
 # Virtual environments
 venv/
@@ -23,6 +24,7 @@ runs/
 !models/best.pt
 *.engine
 *.onnx
+!models/best.onnx
 
 # Dataset label cache
 *.cache
