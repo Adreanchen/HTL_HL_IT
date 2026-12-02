@@ -34,6 +34,4 @@
 6. Kranke besuchen   
 7. Gefangene besuchen
 
-
-
 [6_AB_Weltgemeinwohl.pdf](..\..\..\..\..\Downloads\6_AB_Weltgemeinwohl.pdf) 
