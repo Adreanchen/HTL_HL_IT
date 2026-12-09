@@ -274,15 +274,104 @@ capitalCities.put("England", "London");
 
 <img src="./pics/verketteteListe.png" style="zoom:150%;">
 
+## Binärer Baum
 
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 570" width="100%" style="max-width:1100px;background:#fff" font-family="sans-serif" font-size="15">
+  <g fill="none" stroke="#333" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round">
+    <!-- start -->
+    <rect x="80" y="70" width="90" height="40"/>
+    <text x="100" y="96" fill="#222" stroke="none" font-size="18">start</text>
+    <!-- Wurzel -->
+    <rect x="480" y="60" width="110" height="98"/>
+    <line x1="480" y1="110" x2="590" y2="110"/><line x1="480" y1="134" x2="590" y2="134"/>
+    <text x="535" y="93" fill="#222" stroke="none" font-size="24" text-anchor="middle">20</text>
+    <text x="486" y="127" fill="#222" stroke="none">left</text>
+    <text x="486" y="151" fill="#222" stroke="none">right</text>
+    <!-- Knoten links -->
+    <rect x="260" y="230" width="110" height="98"/>
+    <line x1="260" y1="280" x2="370" y2="280"/><line x1="260" y1="304" x2="370" y2="304"/>
+    <text x="315" y="263" fill="#222" stroke="none" font-size="24" text-anchor="middle">15</text>
+    <text x="266" y="297" fill="#222" stroke="none">left</text>
+    <text x="266" y="321" fill="#222" stroke="none">right</text>
+    <!-- Knoten rechts -->
+    <rect x="700" y="230" width="110" height="98"/>
+    <line x1="700" y1="280" x2="810" y2="280"/><line x1="700" y1="304" x2="810" y2="304"/>
+    <text x="755" y="263" fill="#222" stroke="none" font-size="24" text-anchor="middle">27</text>
+    <text x="706" y="297" fill="#222" stroke="none">left</text>
+    <text x="706" y="321" fill="#222" stroke="none">right</text>
+    <!-- Blatt links-links -->
+    <rect x="120" y="400" width="110" height="98"/>
+    <line x1="120" y1="450" x2="230" y2="450"/><line x1="120" y1="474" x2="230" y2="474"/>
+    <text x="175" y="433" fill="#222" stroke="none" font-size="24" text-anchor="middle">8</text>
+    <text x="126" y="467" fill="#222" stroke="none">left</text>
+    <text x="126" y="491" fill="#222" stroke="none">right</text>
+    <!-- Blatt rechts-links -->
+    <rect x="540" y="400" width="110" height="98"/>
+    <line x1="540" y1="450" x2="650" y2="450"/><line x1="540" y1="474" x2="650" y2="474"/>
+    <text x="595" y="433" fill="#222" stroke="none" font-size="24" text-anchor="middle">23</text>
+    <text x="546" y="467" fill="#222" stroke="none">left</text>
+    <text x="546" y="491" fill="#222" stroke="none">right</text>
+    <!-- Blatt rechts-rechts -->
+    <rect x="860" y="400" width="110" height="98"/>
+    <line x1="860" y1="450" x2="970" y2="450"/><line x1="860" y1="474" x2="970" y2="474"/>
+    <text x="915" y="433" fill="#222" stroke="none" font-size="24" text-anchor="middle">32</text>
+    <text x="866" y="467" fill="#222" stroke="none">left</text>
+    <text x="866" y="491" fill="#222" stroke="none">right</text>
+    <!-- NULL-Boxen -->
+    <rect x="410" y="350" width="64" height="30"/>
+    <rect x="40"  y="525" width="64" height="30"/>
+    <rect x="250" y="525" width="64" height="30"/>
+    <rect x="440" y="525" width="64" height="30"/>
+    <rect x="670" y="525" width="64" height="30"/>
+    <rect x="770" y="525" width="64" height="30"/>
+    <rect x="990" y="525" width="64" height="30"/>
+    <g fill="#222" stroke="none" font-size="16">
+      <text x="418" y="371">NULL</text>
+      <text x="48"  y="546">NULL</text>
+      <text x="258" y="546">NULL</text>
+      <text x="448" y="546">NULL</text>
+      <text x="678" y="546">NULL</text>
+      <text x="778" y="546">NULL</text>
+      <text x="998" y="546">NULL</text>
+    </g>
+    <!-- Pfeillinien -->
+    <path d="M170,90 C270,85 420,65 480,60"/>
+    <path d="M480,122 C430,125 385,175 370,230"/>
+    <path d="M590,146 C640,150 690,180 700,230"/>
+    <path d="M260,292 C235,300 235,350 230,400"/>
+    <path d="M370,316 C390,318 408,332 410,350"/>
+    <path d="M700,292 C675,300 655,350 650,400"/>
+    <path d="M810,316 C840,320 855,360 860,400"/>
+    <path d="M120,462 C108,470 106,500 104,525"/>
+    <path d="M230,486 C245,490 250,505 250,525"/>
+    <path d="M540,462 C520,470 506,500 504,525"/>
+    <path d="M650,486 C665,490 670,505 670,525"/>
+    <path d="M860,462 C845,470 836,500 834,525"/>
+    <path d="M970,486 C985,490 990,505 990,525"/>
+    <!-- Pfeilspitzen -->
+    <polyline points="468.4,66 480,60 467.6,56"/>
+    <polyline points="368.3,217.1 370,230 378,219.7"/>
+    <polyline points="692.7,219.2 700,230 702.5,217.2"/>
+    <polyline points="226.2,387.6 230,400 236.2,388.6"/>
+    <polyline points="403.7,338.7 410,350 413.7,337.6"/>
+    <polyline points="646.2,387.6 650,400 656.2,388.6"/>
+    <polyline points="853.5,388.7 860,400 863.5,387.5"/>
+    <polyline points="100,512.6 104,525 110,513.4"/>
+    <polyline points="245,513 250,525 255,513"/>
+    <polyline points="500,512.6 504,525 510,513.4"/>
+    <polyline points="665,513 670,525 675,513"/>
+    <polyline points="830,512.6 834,525 840,513.4"/>
+    <polyline points="985,513 990,525 995,513"/>
+  </g>
+  <!-- Beschriftungen -->
+  <text x="625" y="95" fill="#6a8fd8" font-size="22">Wurzel</text>
+  <text x="835" y="275" fill="#6a8fd8" font-size="22">Knoten</text>
+  <text x="990" y="440" fill="#6a8fd8" font-size="22">Blatt</text>
+</svg>
 
+https://www.cs.usfca.edu/~galles/visualization/AVLtree.html 
 
-
-
-
-
-
-
+https://visualgo.net/en/bst 
 
 
 
