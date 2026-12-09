@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Temperatures</title>
+</head>
+
+<body>
+    <h1>Temperatures</h1>
+
+    <table>
+        <tr>
+            <th>ID</th>
+            <th>Measure time</th>
+            <th>Temperature (°C)</th>
+        </tr>
+        <tr th:each="t : ${temperatures}">
+            <td th:text="${t.it}">1</td>
+            <td th:text="${#temporals.format(t.measureTime)}"></td>
+        </tr>
+    </table>
+</body>
+
+</html>

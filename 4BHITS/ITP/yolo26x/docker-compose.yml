@@ -1,12 +1,19 @@
+# Standard Lightweight Single-Container Deployment (Python 3.15 + OpenCV DNN ONNX)
+# For NVIDIA DGX Spark (GB10 GPU + TensorRT), use:
+#   docker compose -f docker-compose.dgx.yml up -d --build
 services:
   fll-tracker:
     build:
       context: .
-      # Default slim (~350 MB ONNX Runtime) image; switch to Dockerfile.dgx for NVIDIA DGX Spark TensorRT
-      dockerfile: ${DOCKERFILE:-Dockerfile}
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.15}
     image: fll-yolo-vision:latest
     container_name: fll-yolo26x
     restart: unless-stopped
+
+    # SharedMemory buffer for 1080p zero-copy worker IPC
+    shm_size: "256m"
 
     ports:
       - "${FRONTEND_PORT:-3000}:3000"  # Video Wall / OBS Display
@@ -17,7 +24,14 @@ services:
       LEFT_GPU: ${LEFT_GPU:-0}
       RIGHT_GPU: ${RIGHT_GPU:-0}
       SERVE_STATIC_FRONTEND: "1"
+      SKIP_AUTO_INSTALL: "1"
+      FRONTEND_PORT: "3000"
+      BACKEND_PORT: "8002"
+      LOG_LEVEL: ${LOG_LEVEL:-warning}
+      YOLO_IMGSZ: ${YOLO_IMGSZ:-640}
+      YOLO_CONF: ${YOLO_CONF:-0.55}
       TZ: ${TZ:-Europe/Vienna}
+      HOST_IP: ${HOST_IP:-}
       CONTROL_PASSWORD: ${CONTROL_PASSWORD:-}
       CONTROL_PASSWORD_HASH: ${CONTROL_PASSWORD_HASH:-}
       SESSION_SECRET: ${SESSION_SECRET:-}

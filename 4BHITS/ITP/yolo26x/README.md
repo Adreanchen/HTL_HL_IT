@@ -68,15 +68,41 @@ CONTROL_PASSWORD=your-strong-password
 
 ## 4. Docker Deployment
 
-- **Standard Lightweight Image (Python 3.15, ~300 MB)**:
+Both the Vite Video Wall (`:3000`) and the Secure Control Studio (`:8002`) run inside **one container** with automatic Vite + Tailwind CSS compilation during the multi-stage build.
+
+### Option A: NVIDIA DGX Spark (GB10 GPU / ARM64 / CUDA 13 / TensorRT)
+Uses [`Dockerfile.dgx`](./Dockerfile.dgx) + [`docker-compose.dgx.yml`](./docker-compose.dgx.yml) with NVIDIA GPU passthrough, `ipc: host`, `network_mode: host` (auto-detects your real LAN IP for CORS), and NGC PyTorch + TensorRT:
+
+```bash
+# 1. One-time NVIDIA NGC login (if not already logged in)
+echo "$NGC_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
+# 2. Configure & build/start
+cp .env.example .env
+# Edit .env: set CONTROL_PASSWORD and VIDEO_SOURCE (e.g. 0 or videos/videobombe.mp4)
+docker compose -f docker-compose.dgx.yml up -d --build
+```
+
+- **Stop / Start later (instant, keeps cached multi-GB image)**:
   ```bash
-  cp .env.example .env
-  docker compose up -d --build
+  docker compose -f docker-compose.dgx.yml stop
+  docker compose -f docker-compose.dgx.yml start
   ```
-- **NVIDIA DGX Spark (GB10 TensorRT)**:
+- **Optional — build a native GB10 TensorRT FP16 `.engine`** (saved to `./models/best.engine` and auto-loaded on restart):
   ```bash
-  DOCKERFILE=Dockerfile.dgx docker compose up -d --build
+  docker compose -f docker-compose.dgx.yml run --rm fll-tracker export models/best.pt
+  docker compose -f docker-compose.dgx.yml restart fll-tracker
   ```
+- **USB Webcams**: Check devices with `ls -l /dev/video*` and uncomment the `group_add:` / `devices:` block (or `privileged: true` for live USB hot-plugging) in [`docker-compose.dgx.yml`](./docker-compose.dgx.yml).
+
+### Option B: Standard Lightweight Image (Any Linux / Windows / macOS, ~350 MB)
+Uses [`Dockerfile`](./Dockerfile) + [`docker-compose.yml`](./docker-compose.yml) (Python 3.15 + OpenCV DNN ONNX, zero PyTorch download):
+
+```bash
+cp .env.example .env
+# If accessed from another PC on the LAN in bridge mode, set HOST_IP=<YOUR-LAN-IP> in .env
+docker compose up -d --build
+```
 
 ---
 
@@ -90,12 +116,4 @@ python run.py extract --video-dir videos --auto-label
 python run.py train
 python run.py export        # Exports models/best.onnx (or pass --export-only best.pt for .engine)
 python run.py track         # Standalone OpenCV debug window
-```
-
----
-
-## 6. Running Automated Tests
-
-```bash
-python -m pytest -v tests/test_upgrades.py
 ```

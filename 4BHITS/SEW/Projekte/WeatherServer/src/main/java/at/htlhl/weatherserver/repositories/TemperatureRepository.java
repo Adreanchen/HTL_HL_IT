@@ -28,6 +28,8 @@ public class TemperatureRepository {
             ORDER BY measuretime DESC
             """;
 
+    private final static String INSERT_TEMPERATURE_SQL = "INSERT INTO temperature(measuretime, temp) VALUES (?, ?)";
+
     // Fields *****************************************************************
 
     private final JdbcTemplate jdbcTemplate;

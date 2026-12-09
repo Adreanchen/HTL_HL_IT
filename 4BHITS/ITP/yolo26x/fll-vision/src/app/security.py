@@ -209,6 +209,11 @@ def get_allowed_origins() -> List[str]:
 		origins.add(f"http://{lan_ip}:{frontend_port}")
 		origins.add(f"http://{lan_ip}:{backend_port}")
 
+	host_ip = os.environ.get("HOST_IP", "").strip()
+	if host_ip:
+		origins.add(f"http://{host_ip}:{frontend_port}")
+		origins.add(f"http://{host_ip}:{backend_port}")
+
 	extra = os.environ.get("ALLOWED_ORIGINS", "")
 	for item in extra.split(","):
 		cleaned = item.strip().rstrip("/")

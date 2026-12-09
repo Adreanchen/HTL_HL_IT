@@ -48,6 +48,7 @@ dataset/test/images/*
 !dataset/test/images/.gitkeep
 dataset/test/labels/*
 !dataset/test/labels/.gitkeep
+dataset_v2/
 
 # Node dependencies & logs
 node_modules/

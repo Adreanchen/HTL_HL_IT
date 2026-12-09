@@ -1,0 +1,70 @@
+# Dedicated Single-Container Deployment for NVIDIA DGX Spark (GB10 / ARM64 / sm_121 / TensorRT)
+# Usage:
+#   docker compose -f docker-compose.dgx.yml up -d --build
+#   docker compose -f docker-compose.dgx.yml stop
+#   docker compose -f docker-compose.dgx.yml start
+services:
+  fll-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile.dgx
+      args:
+        PYTORCH_BASE_IMAGE: ${PYTORCH_BASE_IMAGE:-nvcr.io/nvidia/pytorch:25.11-py3}
+    image: fll-yolo26x-spark:latest
+    container_name: fll-yolo26x-spark
+    restart: unless-stopped
+
+    # Host networking on Linux DGX Spark: auto-detects real LAN IP for strict CORS,
+    # eliminates Docker NAT overhead for 60 FPS MJPEG streams, and exposes :3000 & :8002 directly.
+    network_mode: host
+
+    # Required on NVIDIA DGX Spark (GB10 unified memory + /dev/shm for SharedMemory & DataLoader)
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+
+    # NVIDIA Blackwell GB10 GPU access (NVIDIA Container Toolkit)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    environment:
+      VIDEO_SOURCE: ${VIDEO_SOURCE:-0}
+      LEFT_GPU: ${LEFT_GPU:-0}
+      RIGHT_GPU: ${RIGHT_GPU:-0}
+      SERVE_STATIC_FRONTEND: "1"
+      SKIP_AUTO_INSTALL: "1"
+      FRONTEND_PORT: ${FRONTEND_PORT:-3000}
+      BACKEND_PORT: ${BACKEND_PORT:-8002}
+      LOG_LEVEL: ${LOG_LEVEL:-warning}
+      YOLO_IMGSZ: ${YOLO_IMGSZ:-640}
+      YOLO_CONF: ${YOLO_CONF:-0.55}
+      TZ: ${TZ:-Europe/Vienna}
+      CONTROL_PASSWORD: ${CONTROL_PASSWORD:-}
+      CONTROL_PASSWORD_HASH: ${CONTROL_PASSWORD_HASH:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+
+    # Uncomment to pass plugged-in USB webcam(s) into the container (check with `ls -l /dev/video*`):
+    # group_add:
+    #   - video
+    # devices:
+    #   - /dev/video0:/dev/video0
+    #   - /dev/video1:/dev/video1
+    #
+    # Tip: For live USB camera hot-plugging AFTER container startup, you can instead enable:
+    # privileged: true
+
+    volumes:
+      - ./models:/app/models
+      - ./videos:/app/videos
+      - ./dataset:/app/dataset
+      - ./runs:/app/runs
+      - ./teams.txt:/app/teams.txt
+      - ./fll-vision/match_state.json:/app/fll-vision/match_state.json

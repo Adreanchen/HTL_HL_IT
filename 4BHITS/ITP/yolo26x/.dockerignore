@@ -1,11 +1,17 @@
-# Git & IDE
+# Git, Tests & IDE
 .git
 .gitignore
+.pytest_cache/
+tests/
+.python-version
 .vscode
 .idea
 *.log
 .DS_Store
 Thumbs.db
+README.md
+Dockerfile*
+docker-compose*.yml
 
 # Python caches & virtual environments
 __pycache__/
@@ -40,7 +46,7 @@ dataset/valid/labels/*
 dataset/test/images/*
 dataset/test/labels/*
 
-# Duplicate model artifacts (models/best.onnx and models/best.pt are kept)
+# Duplicate/hardware-specific model artifacts (models/best.onnx and models/best.pt are kept)
 best.pt
 best.onnx
 *.engine

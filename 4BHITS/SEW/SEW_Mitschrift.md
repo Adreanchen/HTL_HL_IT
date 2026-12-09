@@ -259,3 +259,30 @@ capitalCities.put("England", "London");
 **Quelle**
 
 - Realisierung von FIFO (First-In – First-Out) und LIFO (Last-In – First-Out) Speichern.
+
+## Datenstrukturen Konzepte
+
+| **Konzept**           | **Interface** |            |         |         |
+| --------------------- | ------------- | ---------- | ------- | ------- |
+|                       | List          | Queue      | Set     | Map     |
+| **Arrays**            | ArrayList     |            |         |         |
+| **verkettete Listen** | LinkedList    | LinkedList |         |         |
+| **Bäume**             |               |            | TreeSet | TreeMap |
+| **Hashtabellen**      |               |            |         | HashMap |
+
+> Eine verkettete List ist eine dynamische Datenstruktur, in der Datenelemente geordnet gespeichert sind.
+
+<img src="./pics/verketteteListe.png" style="zoom:150%;">
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,29 +1,40 @@
 # syntax=docker/dockerfile:1.7
 # ==============================================================================
 # FLL Robot Game Livestream & YOLO26x Vision Tracker
-# NVIDIA DGX Spark (GB10 / ARM64 / sm_121) TensorRT Build
+# Single-container build for NVIDIA DGX Spark (GB10 / ARM64 / sm_121 / TensorRT)
+#
+# Base image: NVIDIA NGC PyTorch (multi-arch: automatically pulls linux/arm64 on
+# DGX Spark with native CUDA 13, Blackwell sm_121 PyTorch, and TensorRT).
 # ==============================================================================
 ARG PYTORCH_BASE_IMAGE=nvcr.io/nvidia/pytorch:25.11-py3
 
+# ------------------------------------------------------------------------------
+# Stage 1: Build Vite Video Wall bundle & Tailwind Control Studio CSS
+# ------------------------------------------------------------------------------
 FROM node:22-slim AS frontend-builder
 
 WORKDIR /workspace/fll-robot-game-livestream
 
-COPY fll-robot-game-livestream/package.json ./
-RUN npm install --no-audit --no-fund
+COPY fll-robot-game-livestream/package.json fll-robot-game-livestream/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY fll-robot-game-livestream/ ./
 COPY fll-vision/src/app/static /workspace/fll-vision/src/app/static
 RUN npm run build:css && npm run build
 
+# ------------------------------------------------------------------------------
+# Stage 2: NVIDIA DGX Spark (GB10 Blackwell + ARM64 + TensorRT) Runtime
+# ------------------------------------------------------------------------------
 FROM ${PYTORCH_BASE_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     SERVE_STATIC_FRONTEND=1 \
+    SKIP_AUTO_INSTALL=1 \
     FRONTEND_PORT=3000 \
     BACKEND_PORT=8002 \
+    LOG_LEVEL=warning \
     PYTHONPATH=/app:/app/fll-vision \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
     ULTRALYTICS_AUTOINSTALL=False
@@ -41,6 +52,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Install runtime & Ultralytics helper dependencies while strictly preserving
+# NGC's native GB10/sm_121 PyTorch, torchvision, TensorRT, and NumPy builds.
 RUN python3 -c "import numpy; print(f'numpy=={numpy.__version__}')" > /tmp/ngc-constraints.txt \
     && pip install --no-cache-dir -c /tmp/ngc-constraints.txt \
         "fastapi>=0.115.0" \
@@ -58,11 +71,12 @@ RUN python3 -c "import numpy; print(f'numpy=={numpy.__version__}')" > /tmp/ngc-c
         "tqdm" \
         "polars" \
         "ultralytics-thop" \
-    && (pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless >/dev/null 2>&1 || true) \
+    && (pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python opencv-contrib-python-headless >/dev/null 2>&1 || true) \
     && pip install --no-cache-dir --no-deps \
         "opencv-python-headless>=4.10.0" \
         "ultralytics>=8.4.200" \
-    && rm -f /tmp/ngc-constraints.txt
+    && rm -f /tmp/ngc-constraints.txt \
+    && python3 -c "import torch, torchvision, cv2, numpy, ultralytics, fastapi, uvicorn, websockets; print('DGX Runtime OK:', torch.__version__, 'CUDA:', torch.version.cuda, 'CV2:', cv2.__version__, 'Ultralytics:', ultralytics.__version__)"
 
 COPY . /app
 COPY --from=frontend-builder /workspace/fll-robot-game-livestream/dist /app/fll-robot-game-livestream/dist
@@ -73,6 +87,6 @@ RUN mkdir -p /app/videos /app/models /app/runs /app/dataset/raw
 EXPOSE 3000 8002
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/api/state', timeout=3)" || exit 1
+    CMD python3 -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"BACKEND_PORT\", \"8002\")}/api/state', timeout=3)" || exit 1
 
 ENTRYPOINT ["python3", "run.py"]
